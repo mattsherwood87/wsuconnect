@@ -185,7 +185,9 @@ if __name__ == '__main__':
                     argStr = f'--in-file {inTargFile} --seg {asegToProcess} --out-dir {outDir}'
                     if options.OVERWRITE:
                         argStr += ' --overwrite'
-                    job_segstats.add_arg(argStr)
+                    #name each argument so condor writes a separate .output/.error/.log per input file
+                    jobName = re.sub(r'[^A-Za-z0-9_-]','_',os.path.basename(inTargFile).replace('.nii.gz',''))
+                    job_segstats.add_arg(argStr, name=jobName)
                     segstats_flag = True
                     if options.progress:
                         print('Added job for mri_segstats for ' + inTargFile)
