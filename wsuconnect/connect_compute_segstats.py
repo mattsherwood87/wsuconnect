@@ -136,43 +136,50 @@ if __name__ == '__main__':
     if 'discard' in df_participants.columns:
         df_participants = df_participants[~df_participants['discard']]
 
-    #search each raw directory
-    # allSegsToProcess = st.mysql.sql_query(searchtable=st.creds.searchTable,regex='aseg.mgz',searchcol='filename',progress=False,exclusion=['aparc','DKTatlas','a2009s','a2005'])
+    #find every aparc+aseg segmentation and group them by subject and session
     allSegsToProcess = st.mysql.sql_query(searchtable=st.creds.searchTable,regex='aseg.mgz',searchcol='filename',progress=False,inclusion=["aparc+"],exclusion=['DKTatlas','a2009s','a2005'])
-    # df_fullDataMatrix = pd.read_csv(outputCsv)
-    segstats_flag = False
-    for asegToProcess in allSegsToProcess:
-        print(asegToProcess)
-
+    d_segs = {}
+    for asegToProcess in sorted(allSegsToProcess):
         if 'fsaverage' in asegToProcess:
-            print('\tskipping...')
             continue
         st.subject.get_id(asegToProcess)
-        st.subject.check(st.creds.dataDir)
-        print(f"\tsub-{st.subject.id}, ses-{st.subject.sesNum}, discard: {st.subject.discard}")
-        
-        if st.subject.discard:
-            continue
+        d_segs.setdefault(st.subject.id, {}).setdefault(st.subject.sesNum, []).append(asegToProcess)
 
-        # print('\tproceeding')
+    segstats_flag = False
+    for subId in sorted(d_segs.keys()):
+        d_subSegs = d_segs[subId]
+        ls_subSegs = [s for segs in d_subSegs.values() for s in segs]
 
         #loop over all provided imaging types
         for inputType in ls_inputType:
 
-            #loop over any files found using specified search criteria
-            if segstatsInput['fmriprep']:
-                # print(os.path.join(st.creds.dataDir,'derivatives','sub-' + st.subject.id,'ses-*',*segstatsInput[inputType]['regex']))
-                print(os.path.join(st.creds.dataDir,'derivatives','sub-' + st.subject.id,'ses-*',*segstatsInput[inputType]['regex']))
-                inTargFiles = glob(os.path.join(st.creds.dataDir,'derivatives','sub-' + st.subject.id,'ses-*',*segstatsInput[inputType]['regex']))
-            else:
-                print(os.path.join(st.creds.dataDir,'derivatives','sub-' + st.subject.id,'ses-' + st.subject.sesNum,*segstatsInput[inputType]['regex']))
-                inTargFiles = glob(os.path.join(st.creds.dataDir,'derivatives','sub-' + st.subject.id,'ses-' + st.subject.sesNum,*segstatsInput[inputType]['regex']))
-
+            #find the input files for every session of this subject
+            searchPath = os.path.join(st.creds.dataDir,'derivatives','sub-' + subId,'ses-*',*segstatsInput[inputType]['regex'])
+            print(searchPath)
+            inTargFiles = sorted(f for f in glob(searchPath) if 'space-FS' not in os.path.basename(f))
             print(len(inTargFiles))
+
             for inTargFile in inTargFiles:
                 st.subject.get_id(inTargFile)
-                outDir = os.path.join(st.creds.dataDir,'derivatives','sub-' + st.subject.id, 'ses-' + st.subject.sesNum,segstatsInput[inputType]['type'])
+                st.subject.check(st.creds.dataDir)
+                print(f"\tsub-{st.subject.id}, ses-{st.subject.sesNum}, discard: {st.subject.discard}")
+                if st.subject.discard:
+                    continue
 
+                #pair the input file with the aparc+aseg from the same session,
+                #or with the subject's only aparc+aseg when FreeSurfer was not run sessionwise
+                if st.subject.sesNum in d_subSegs and len(d_subSegs[st.subject.sesNum]) == 1:
+                    asegToProcess = d_subSegs[st.subject.sesNum][0]
+                elif len(ls_subSegs) == 1:
+                    asegToProcess = ls_subSegs[0]
+                else:
+                    print(f"\tWARNING: no unique aparc+aseg.mgz for sub-{st.subject.id} ses-{st.subject.sesNum}, skipping {inTargFile}")
+                    for s in ls_subSegs:
+                        print(f"\t\tfound: {s}")
+                    continue
+                print(f"\tusing segmentation: {asegToProcess}")
+
+                outDir = os.path.join(st.creds.dataDir,'derivatives','sub-' + st.subject.id, 'ses-' + st.subject.sesNum,segstatsInput[inputType]['type'])
 
                 if options.SUBMIT:
                     argStr = f'--in-file {inTargFile} --seg {asegToProcess} --out-dir {outDir}'
@@ -183,29 +190,7 @@ if __name__ == '__main__':
                     if options.progress:
                         print('Added job for mri_segstats for ' + inTargFile)
                 else:
-                    st.compute_segstats(inTargFile,asegToProcess,outDir)
-
-                # if not os.path.isdir(outDir):
-                #     os.makedirs(outDir)
-
-                # outFile = inTargFile.replace('space-','space-FS')
-                # if not os.path.isfile(outFile):
-                #     vol2volCmd = 'mri_vol2vol --mov ' + inTargFile + ' --targ ' + os.path.join(os.path.dirname(asegToProcess),'T1.mgz') + ' --regheader --o ' + outFile + ' --no-save-reg'
-                #     os.system(vol2volCmd)
-                #     print('SUCCESS: moved input file to ' + os.path.join(os.path.dirname(asegToProcess),'T1.mgz'))
-
-
-
-                # if not os.path.isfile(os.path.join(outDir,os.path.basename(inTargFile).replace('.nii.gz','.dat'))) or options.OVERWRITE:
-                #     if not options.SUBMIT:
-                #         os.system('mri_segstats --seg ' + asegToProcess + ' --nonempty --ctab-default --in ' + outFile + ' --sum ' + os.path.join(outDir,os.path.basename(outFile).replace('.nii.gz','.dat')))
-                #     else:
-                #         job_segstats.add_arg('--seg ' + asegToProcess + ' --nonempty --ctab-default --in ' + outFile + ' --sum ' + os.path.join(outDir,os.path.basename(outFile).replace('.nii.gz','.dat')))
-                #         segstats_flag = True
-                #         if options.progress:
-                #             print('Added job for mri_segstats for ' + inTargFile)
-
-        
+                    st.compute_segstats(inTargFile,asegToProcess,outDir,options.OVERWRITE)
 
     if segstats_flag:
         dagman.build_submit()

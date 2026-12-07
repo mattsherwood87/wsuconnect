@@ -30,20 +30,29 @@ def compute_segstats(in_file: str, in_seg: str, out_dir: str, overwrite: str=Fal
     :raises Exception: generic error from attenpted deletion
     """    
     import os
+    import subprocess
     if not os.path.isdir(out_dir):
         os.makedirs(out_dir)
 
-    outFile = in_file.replace('space-','space-FS')
-    if not os.path.isfile(outFile):
-        vol2volCmd = 'mri_vol2vol --mov ' + in_file + ' --targ ' + os.path.join(os.path.dirname(in_seg),'T1.mgz') + ' --regheader --o ' + outFile + ' --no-save-reg'
-        os.system(vol2volCmd)
-        print('SUCCESS: moved input file to ' + os.path.join(os.path.dirname(in_seg),'T1.mgz'))
+    if 'space-' not in os.path.basename(in_file):
+        raise ValueError(f"input file has no space- entity, cannot name the resampled file: {in_file}")
+    outFile = os.path.join(os.path.dirname(in_file),os.path.basename(in_file).replace('space-','space-FS'))
+    datFile = os.path.join(out_dir,os.path.basename(outFile).replace('.nii.gz','_aparc+aseg.dat'))
+    targFile = os.path.join(os.path.dirname(in_seg),'T1.mgz')
 
+    #resample the input to the FreeSurfer T1.mgz grid; write to a temporary name first
+    #so a partly written file is never picked up by another job
+    if not os.path.isfile(outFile) or overwrite:
+        tmpFile = outFile.replace('.nii.gz',f'_tmp{os.getpid()}.nii.gz')
+        subprocess.run(['mri_vol2vol','--mov',in_file,'--targ',targFile,'--regheader','--o',tmpFile,'--no-save-reg'],check=True)
+        os.replace(tmpFile,outFile)
+        print('SUCCESS: moved input file to ' + targFile)
 
-
-    if not os.path.isfile(os.path.join(out_dir,os.path.basename(outFile).replace('.nii.gz','_aparc+aseg.dat'))) or overwrite:
-        os.system('mri_segstats --seg ' + in_seg + ' --nonempty --ctab-default --in ' + outFile + ' --sum ' + os.path.join(out_dir,os.path.basename(outFile).replace('.nii.gz','_aparc+aseg.dat')))
-        print(f"Output stats saved to: {os.path.join(out_dir,os.path.basename(outFile).replace('.nii.gz','_aseg.dat'))}")
+    if not os.path.isfile(datFile) or overwrite:
+        tmpDat = datFile.replace('.dat',f'_tmp{os.getpid()}.dat')
+        subprocess.run(['mri_segstats','--seg',in_seg,'--nonempty','--ctab-default','--in',outFile,'--sum',tmpDat],check=True)
+        os.replace(tmpDat,datFile)
+        print(f"Output stats saved to: {datFile}")
 
 
 if __name__ == '__main__':
