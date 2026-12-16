@@ -4,7 +4,8 @@
 # Created by Matthew Sherwood (matt.sherwood@wright.edu, matthew.sherwood.7.ctr@us.af.mil)
 # Created on 16 Dec 2026
 #
-# Modified on
+# Modified on 16 Dec 2026 - transfer_executable = False (run the script from the bind-mounted package, not a
+#                           copy in /var/lib/condor/execute); jobs get the full --enigma-dir path
 
 import os
 import argparse
@@ -13,13 +14,13 @@ import re
 from pycondor import Dagman
 
 import wsuconnect.support_tools as st
-from wsuconnect.support_tools.enigma_roi import enigma_roi, organize_enigma, find_enigma_files, DTI_METRICS
+from wsuconnect.support_tools.enigma_roi import enigma_roi, organize_enigma, find_enigma_files, default_enigma_dir, DTI_METRICS
 from wsuconnect.support_tools.flirt import find_inputs, parse_bids
 
 
 # GLOBAL INFO
 #versioning
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 DATE = '16 December 2026'
 
 # ******************* PARSE COMMAND LINE ARGUMENTS ********************
@@ -58,8 +59,9 @@ if __name__ == '__main__':
         organize_enigma(st.creds.dataDir, participants_tsv=participantsFile, split_by=options.SPLITBY)
         raise SystemExit
 
-    #fail early (before submitting) if data/enigma is incomplete
-    find_enigma_files(options.ENIGMA_DIR)
+    #fail early (before submitting) if data/enigma is incomplete; the jobs get the full path
+    enigmaDir = os.path.abspath(options.ENIGMA_DIR) if options.ENIGMA_DIR else default_enigma_dir()
+    find_enigma_files(enigmaDir)
 
     #dtifit FA maps in derivatives/sub-*/[ses-*/]dwi (not the space-<label> outputs of dti_flirt or this program)
     params = {'main_image_params': {'input_bids_location': 'derivatives',
@@ -81,7 +83,7 @@ if __name__ == '__main__':
 
         if not options.SUBMIT:
             try:
-                enigma_roi(f, st.creds.dataDir, enigma_dir=options.ENIGMA_DIR, metrics=options.METRICS,
+                enigma_roi(f, st.creds.dataDir, enigma_dir=enigmaDir, metrics=options.METRICS,
                            keep_work=options.KEEP_WORK, overwrite=options.OVERWRITE, progress=options.progress)
             except Exception as e:
                 print(f"ERROR: ENIGMA ROI protocol failed for {f}: {e}")
@@ -108,11 +110,11 @@ if __name__ == '__main__':
                                                      docker_image='wsuconnect/neuro:docker',
                                                      docker_mount_if=st.creds.dockerMountIf,
                                                      request_cpus=1,
-                                                     request_memory='8g')
+                                                     request_memory='8g',
+                                                     extra_lines=['transfer_executable = False'])
 
         argStr = f"--in-file {f} --data-dir {st.creds.dataDir}"
-        if options.ENIGMA_DIR:
-            argStr += f" --enigma-dir {options.ENIGMA_DIR}"
+        argStr += f" --enigma-dir {enigmaDir}"
         if options.METRICS:
             argStr += ' --metrics ' + ' '.join(options.METRICS)
         if options.KEEP_WORK:
@@ -143,7 +145,8 @@ if __name__ == '__main__':
                                                               docker_image='wsuconnect/neuro:docker',
                                                               docker_mount_if=st.creds.dockerMountIf,
                                                               request_cpus=1,
-                                                              request_memory='2g')
+                                                              request_memory='2g',
+                                                              extra_lines=['transfer_executable = False'])
             argStr = f"--organize --data-dir {st.creds.dataDir}"
             if participantsFile:
                 argStr += f" --participants {participantsFile}"

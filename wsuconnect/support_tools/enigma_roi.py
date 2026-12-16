@@ -4,8 +4,8 @@
 # Copywrite Matthew Sherwood (matt.sherwood@wright.edu, matthew.sherwood.7.ctr@us.af.mil)
 # Created on 16 Dec 2026
 #
-# Modified on
-VERSION = '1.0.0'
+# Modified on 16 Dec 2026 - data/enigma found from the installed package, not this file's location (condor copy)
+VERSION = '1.0.1'
 DATE = '16 December 2026'
 
 import argparse
@@ -147,6 +147,15 @@ def read_lut(lut_file: str=None) -> dict:
     return lut
 
 
+def default_enigma_dir() -> str:
+    """
+    The package's data/enigma folder, found from the installed wsuconnect package (not from this file, which
+    HTCondor may run from a copy in its execute folder).
+    """
+    import wsuconnect.data
+    return os.path.join(os.path.dirname(os.path.realpath(wsuconnect.data.__file__)), 'enigma')
+
+
 def find_enigma_files(enigma_dir: str=None) -> dict:
     """
     Find the ENIGMA-DTI template, masks, skeleton, JHU atlas and look-up table.
@@ -160,7 +169,7 @@ def find_enigma_files(enigma_dir: str=None) -> dict:
     :rtype: dict
     """
     if not enigma_dir:
-        enigma_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'data', 'enigma')
+        enigma_dir = default_enigma_dir()
     files = {k: os.path.join(enigma_dir, v) for k, v in ENIGMA_FILES.items()}
     missing = [v for k, v in files.items() if k != 'lut' and not os.path.isfile(v)]
     lc = os.path.join(enigma_dir, LOWER_CINGULUM)
