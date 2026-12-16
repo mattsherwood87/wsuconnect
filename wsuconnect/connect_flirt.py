@@ -29,7 +29,7 @@ DATE = '16 December 2026'
 
 # ******************* PARSE COMMAND LINE ARGUMENTS ********************
 #input argument parser
-parser = argparse.ArgumentParser(description="Register images (e.g., APTw, ASL) to the fMRIPrep/sMRIPrep/ASLPrep preprocessed T1w with FSL FLIRT, apply the registration to secondary images (e.g., MTRasym), carry everything to standard space with the nipreps T1w-to-standard transform, and write QC figures and HTML reports, as defined in the project's <image_type>_flirt_input.json.")
+parser = argparse.ArgumentParser(description="Register images (e.g., APTw, ASL) to the T1w with FSL FLIRT (using fMRIPrep/sMRIPrep/ASLPrep anatomy, or its own BET and FLIRT to FSL MNI when the control file sets anatomy_source to fsl), apply the registration to secondary images (e.g., MTRasym), carry everything to T1w, FreeSurfer T1 and standard space, and write QC figures and HTML reports, as defined in the project's <image_type>_flirt_input.json.")
 parser.add_argument('-p','--project', required=True, action="store", dest="PROJECT", help="Perform FLIRT for the selected project (project identifier in credentials.json)", default=None)
 parser.add_argument('-t','--type', required=True, nargs='+', action="store", dest="TYPES", help="image type(s) to register, e.g. apt or asl; each reads <project>_<type>_flirt_input.json from the project's code directory")
 parser.add_argument('--subjects', nargs='+', action="store", dest="SUBJECTS", help="only process these subjects (default: all subjects in participants.tsv that are not discarded)", default=None)

@@ -133,6 +133,19 @@ def load_control_file(control_file: str) -> dict:
         params = json.load(j)
     if 'main_image_params' not in params:
         raise ValueError(f"{control_file} has no main_image_params")
+    params.setdefault('anatomy_source', 'nipreps')
+    if params['anatomy_source'] not in ('nipreps', 'fsl'):
+        raise ValueError(f"anatomy_source must be 'nipreps' or 'fsl', not {params['anatomy_source']}")
+    if params['anatomy_source'] == 'fsl':
+        if 'fsl_anat_params' not in params:
+            raise ValueError(f"{control_file}: anatomy_source 'fsl' needs fsl_anat_params")
+        fa = params['fsl_anat_params']
+        fa.setdefault('input_bids_location', 'rawdata')
+        fa.setdefault('input_bids_labels', {'suffix': 'T1w'})
+        fa['input_bids_labels'].setdefault('extension', 'nii.gz')
+        fa.setdefault('bet', {'frac': 0.5, 'robust': True})
+        fa.setdefault('flirt_params', {'cost': 'corratio', 'dof': 12, 'searchr_x': [-90, 90], 'searchr_y': [-90, 90], 'searchr_z': [-90, 90]})
+        params.setdefault('standard_params', [{'space': 'MNI152NLin6Asym', 'resolution': '2', 'file': 'MNI152_T1_2mm_brain.nii.gz'}])
     for k, v in _DEFAULTS.items():
         params.setdefault(k, v)
     if isinstance(params['standard_params'], dict):
@@ -286,6 +299,106 @@ def find_freesurfer(data_dir: str, subjects_dir: str, subject: str, session: str
         f = sorted(glob(os.path.join(anat_dir, f"sub-{subject}*_from-T1w_to-fsnative_mode-image_xfm.txt")))
         xfm = f[0] if f else None
     return {'subject_dir': fsDir, 't1': os.path.join(fsDir, 'mri', 'T1.mgz'), 'xfm': xfm}
+
+
+def fsl_anat(data_dir: str, params: dict, subject: str, session: str=None, overwrite: bool=False, progress: bool=False) -> dict:
+    """
+    Prepare the T1w and its standard-space registration without fMRIPrep/sMRIPrep/ASLPrep
+    (``"anatomy_source": "fsl"``): find the T1w, run BET on it (unless ``bet`` is false, for a T1w that is
+    already brain extracted) and FLIRT the brain to each FSL standard image in ``standard_params``.
+
+    Outputs go to ``derivatives/sub-<label>[/ses-<label>]/anat`` and are reused by later images of the same
+    subject/session unless overwrite is set.
+
+    :param data_dir: fullpath to the project's data directory
+    :type data_dir: str
+
+    :param params: control parameters from :func:`load_control_file`
+    :type params: dict
+
+    :param subject: subject label, without sub-
+    :type subject: str
+
+    :param session: session label, without ses-, defaults to None
+    :type session: str, optional
+
+    :return: the same dictionary as :func:`find_anat` (standard transforms are ITK affines)
+    :rtype: dict
+    """
+    import nibabel as nib
+    import numpy as np
+    fa = params['fsl_anat_params']
+    root = os.path.join(data_dir, fa['input_bids_location'], f"sub-{subject}")
+    want = dict(fa['input_bids_labels'])
+    suffix = want.get('suffix', 'T1w')
+
+    def _search(d):
+        return [f for f in sorted(glob(os.path.join(d, '**', f"*_{suffix}.nii*"), recursive=True))
+                if '_space-' not in os.path.basename(f) and _matches(parse_bids(f), want)]
+    t1 = _search(os.path.join(root, f"ses-{session}")) if session else []
+    if not t1:
+        allT1 = _search(root)
+        sessions = {parse_bids(f).get('session') for f in allT1}
+        t1 = allT1 if len(sessions) == 1 else []
+    if not t1:
+        return None
+    if len(t1) > 1:
+        print(f"WARNING: {len(t1)} T1w images match {want}, using {t1[0]}")
+    t1 = t1[0]
+    t1Labels = parse_bids(t1)
+    t1Ses = t1Labels.get('session')
+    anatDir = os.path.join(data_dir, 'derivatives', f"sub-{subject}", *([f"ses-{t1Ses}"] if t1Ses else []), 'anat')
+    os.makedirs(anatDir, exist_ok=True)
+    base = {k: v for k, v in t1Labels.items() if k in ('subject', 'session', 'acquisition', 'reconstruction', 'run')}
+    if progress:
+        print(f"T1w (FSL mode): {t1}")
+
+    brain = os.path.join(anatDir, build_bids({**base, 'description': 'brain', 'suffix': 'T1w', 'extension': 'nii.gz'}))
+    mask = os.path.join(anatDir, build_bids({**base, 'description': 'brain', 'suffix': 'mask', 'extension': 'nii.gz'}))
+    if fa['bet']:
+        if overwrite or not (os.path.isfile(brain) and os.path.isfile(mask)):
+            betOpts = fa['bet'] if isinstance(fa['bet'], dict) else {}
+            cmd = ['bet', t1, brain, '-m', '-f', betOpts.get('frac', 0.5)]
+            if betOpts.get('robust', True):
+                cmd.append('-R')
+            if betOpts.get('vertical_gradient'):
+                cmd += ['-g', betOpts['vertical_gradient']]
+            _run(cmd, progress)
+            os.replace(brain.replace('.nii.gz', '_mask.nii.gz'), mask)
+        head = t1
+    else:
+        #the input is already brain extracted: the mask is everything non-zero
+        brain, head = t1, t1
+        if overwrite or not os.path.isfile(mask):
+            img = nib.load(t1)
+            _save(nib.Nifti1Image((np.asanyarray(img.dataobj) != 0).astype(np.uint8), img.affine), mask)
+
+    out = {'anat_dir': anatDir, 't1w': head, 'brain': brain, 'mask': mask, 'dseg': None, 'standard': {}}
+    fsldir = os.environ.get('FSLDIR', '')
+    for sp in params['standard_params']:
+        space, res = sp['space'], sp.get('resolution')
+        ref = sp.get('file') or sp.get('reference')
+        if not ref:
+            print(f"WARNING: standard_params entry for {space} has no 'file' (needed with anatomy_source 'fsl'), skipping")
+            continue
+        if not os.path.isabs(ref):
+            ref = os.path.join(fsldir, 'data', 'standard', ref)
+        if not os.path.isfile(ref):
+            print(f"WARNING: standard image not found, skipping {space}: {ref}")
+            continue
+        xfmLabels = {**base, 'from': 'T1w', 'to': space, 'mode': 'image', 'suffix': 'xfm'}
+        mat = os.path.join(anatDir, build_bids({**xfmLabels, 'extension': 'mat'}))
+        txt = os.path.join(anatDir, build_bids({**xfmLabels, 'extension': 'txt'}))
+        if overwrite or not os.path.isfile(txt):
+            if progress:
+                print(f"FLIRT T1w -> {space}")
+            run_flirt(brain, ref, mat, fa['flirt_params'], progress=progress)
+            xfm = fsl_to_itk(mat, brain, ref, txt)
+            #T1w brain in standard space, for QC
+            resample(brain, [xfm], ref, os.path.join(anatDir, build_bids({**base, 'space': space, 'resolution': res, 'description': 'brain', 'suffix': 'T1w', 'extension': 'nii.gz'})), 3)
+        stdMask = ref.replace('.nii.gz', '_mask.nii.gz')
+        out['standard'][space] = {'xfm': txt, 'ref': ref, 'mask': stdMask if os.path.isfile(stdMask) else None, 'dseg': None, 'resolution': res}
+    return out
 
 
 def _templateflow_ref(space: str, resolution: str=None) -> str:
@@ -727,12 +840,17 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
         print(f"Report already exists, skipping (use --overwrite to redo): {report}")
         return None
 
-    # ---------------- nipreps anatomy ----------------
-    anat = find_anat(DATA_DIR, params['nipreps_dir'], sub, ses, params['standard_params'])
-    if not anat:
-        raise FileNotFoundError(f"no desc-preproc_T1w and desc-brain_mask for sub-{sub} under {os.path.join(DATA_DIR, params['nipreps_dir'])}; run fMRIPrep/sMRIPrep/ASLPrep first")
+    # ---------------- anatomy: nipreps outputs, or BET + FLIRT here ----------------
+    if params['anatomy_source'] == 'fsl':
+        anat = fsl_anat(DATA_DIR, params, sub, ses, overwrite=overwrite, progress=progress)
+        if not anat:
+            raise FileNotFoundError(f"no T1w matching {params['fsl_anat_params']['input_bids_labels']} for sub-{sub} in {params['fsl_anat_params']['input_bids_location']}")
+    else:
+        anat = find_anat(DATA_DIR, params['nipreps_dir'], sub, ses, params['standard_params'])
+        if not anat:
+            raise FileNotFoundError(f"no desc-preproc_T1w and desc-brain_mask for sub-{sub} under {os.path.join(DATA_DIR, params['nipreps_dir'])}; run fMRIPrep/sMRIPrep/ASLPrep first, or set \"anatomy_source\": \"fsl\"")
     if progress:
-        print(f"Preprocessed T1w: {anat['t1w']}\nBrain mask: {anat['mask']}")
+        print(f"T1w: {anat['t1w']}\nBrain mask: {anat['mask']}")
 
     # ---------------- secondary images ----------------
     secondaries = []
@@ -772,7 +890,7 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
 
         # ---------------- 2. FLIRT to the T1w ----------------
         if params['reference_params'].get('use_brain', True):
-            t1Ref = mask_image(anat['t1w'], anat['mask'], os.path.join(work, 'T1w_brain.nii.gz'))
+            t1Ref = anat.get('brain') or mask_image(anat['t1w'], anat['mask'], os.path.join(work, 'T1w_brain.nii.gz'))
         else:
             t1Ref = anat['t1w']
         xfmLabels = {k: v for k, v in mainOut.items() if k in ('subject', 'session', 'task', 'acquisition', 'run')}
@@ -852,8 +970,10 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
             if not ref:
                 print(f"WARNING: no {space} reference grid found, skipping {space}")
                 continue
-            h5 = nt.manip.load(std['xfm'], fmt='itk')
-            chain = list(h5.transforms) + [aff]
+            if std['xfm'].endswith('.h5'):
+                chain = list(nt.manip.load(std['xfm'], fmt='itk').transforms) + [aff]
+            else:
+                chain = [nt.linear.load(std['xfm'], fmt='itk'), aff]
             outputs[space] = []
             regStd[space] = (os.path.join(outDir, build_bids(out_labels(mainOut, {}, space=space, resolution=res, description='ref', extension='nii.gz'))), ref, std.get('mask'))
             resample(refVol, chain, ref, regStd[space][0], order)
