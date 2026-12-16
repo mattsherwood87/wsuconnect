@@ -28,9 +28,10 @@ parser.add_argument('--exclude', action='store', dest="EXCLUDE", help="drop regi
 parser.add_argument('--split-by', action='store', dest="SPLITBY", help="participants.tsv column (e.g. group); also write one wide table per value of this column", default=None)
 
 
-DAT_SUFFIX = '_aparc+aseg.dat'
+DEFAULT_SEG = 'aparc+aseg'
 DEFAULT_COLUMNS = ['Index','SegId','NVoxels','Volume_mm3','StructName','Mean','StdDev','Min','Max','Range']
 SKIP_ENTITIES = ['sub','ses','space']
+INTENSITY_COLUMNS = ['Mean','StdDev','Min','Max','Range']
 
 
 def segstats_patterns(entry: dict) -> list:
@@ -58,13 +59,16 @@ def segstats_patterns(entry: dict) -> list:
     return [(m, regex[:-1] + [regex[-1].replace('{metric}', m)]) for m in metrics]
 
 
-def dat_name_pattern(in_pattern: str) -> str:
+def dat_name_pattern(in_pattern: str, seg: str = DEFAULT_SEG) -> str:
     """
     Turn a search pattern for compute_segstats input files into the pattern of the .dat files it
-    writes (``space-<label>`` becomes ``space-FS<label>``, ``.nii.gz`` becomes ``_aparc+aseg.dat``).
+    writes (``space-<label>`` becomes ``space-FS<label>``, ``.nii.gz`` becomes ``_<seg>.dat``).
 
     :param in_pattern: file name glob of the input images, e.g. ``*_space-T1w_FA.nii.gz``
     :type in_pattern: str
+
+    :param seg: FreeSurfer segmentation name, e.g. ``aparc+aseg`` or ``wmparc``, defaults to 'aparc+aseg'
+    :type seg: str, optional
 
     :return: file name glob of the .dat files, e.g. ``*_space-FST1w_FA_aparc+aseg.dat``
     :rtype: str
@@ -74,13 +78,14 @@ def dat_name_pattern(in_pattern: str) -> str:
         pattern = pattern[:-len('.nii.gz')]
     elif pattern.endswith('.nii'):
         pattern = pattern[:-len('.nii')]
-    return pattern + DAT_SUFFIX
+    return pattern + f'_{seg}.dat'
 
 
 def segstats_dat_globs(data_dir: str, entry: dict) -> list:
     """
     Glob patterns of the .dat files that connect_compute_segstats.py writes for one entry of
-    <project>_compute_segstats_input.json (one pattern per metric).
+    <project>_compute_segstats_input.json (one pattern per metric). The entry's optional ``seg``
+    (default ``aparc+aseg``, or e.g. ``wmparc``) names the segmentation.
 
     :param data_dir: project directory (holds derivatives/)
     :type data_dir: str
@@ -91,8 +96,30 @@ def segstats_dat_globs(data_dir: str, entry: dict) -> list:
     :return: glob patterns, e.g. ``<data_dir>/derivatives/sub-*/ses-*/dwi/*_space-FST1w_FA_aparc+aseg.dat``
     :rtype: list
     """
-    return [os.path.join(data_dir, 'derivatives', 'sub-*', 'ses-*', entry['type'], dat_name_pattern(regex[-1]))
+    return [os.path.join(data_dir, 'derivatives', 'sub-*', 'ses-*', entry['type'], dat_name_pattern(regex[-1], entry.get('seg', DEFAULT_SEG)))
             for _, regex in segstats_patterns(entry)]
+
+
+def segstats_multiplier(entry: dict, metric: str = None) -> float:
+    """
+    Read the optional ``mul`` of one compute_segstats input JSON entry: one number for every
+    metric, or one per metric, e.g. ``"mul": {"MD": 1000, "AD": 1000, "RD": 1000}``.
+    mri_segstats writes 4 decimals, so diffusivities around 0.0008 mm2/s need ``1000`` to keep
+    their precision; the organizer divides it back out.
+
+    :param entry: one input type from the compute_segstats input JSON
+    :type entry: dict
+
+    :param metric: metric name from ``metrics``, defaults to None
+    :type metric: str, optional
+
+    :return: the multiplier, or None when not set
+    :rtype: float
+    """
+    mul = entry.get('mul')
+    if isinstance(mul, dict):
+        mul = mul.get(metric) if metric else None
+    return float(mul) if mul else None
 
 
 def organize_options(entry: dict) -> dict:
@@ -112,7 +139,10 @@ def organize_options(entry: dict) -> dict:
 
 def read_segstats_dat(dat_file: str) -> pd.DataFrame:
     """
-    Read an mri_segstats summary file. Column names come from its ``# ColHeaders`` line.
+    Read an mri_segstats summary file. Column names come from its ``# ColHeaders`` line. When
+    mri_segstats ran with ``--mul`` (or ``--div``), as recorded on its ``# cmdline`` line, the
+    intensity columns (Mean, StdDev, Min, Max, Range) are divided back to the image's own units,
+    which keeps the precision of small values such as MD/AD/RD (mri_segstats writes 4 decimals).
 
     :param dat_file: fullpath to the .dat file
     :type dat_file: str
@@ -122,6 +152,7 @@ def read_segstats_dat(dat_file: str) -> pd.DataFrame:
     """
     columns = None
     rows = []
+    scale = 1.0
     with open(dat_file) as f:
         for line in f:
             line = line.strip()
@@ -130,6 +161,12 @@ def read_segstats_dat(dat_file: str) -> pd.DataFrame:
             if line.startswith('#'):
                 if line.startswith('# ColHeaders'):
                     columns = line.split()[2:]
+                elif line.startswith('# cmdline'):
+                    parts = line.split()
+                    if '--mul' in parts:
+                        scale *= float(parts[parts.index('--mul') + 1])
+                    if '--div' in parts:
+                        scale /= float(parts[parts.index('--div') + 1])
                 continue
             rows.append(line.split())
     if columns is None:
@@ -140,6 +177,10 @@ def read_segstats_dat(dat_file: str) -> pd.DataFrame:
     for c in df.columns:
         if c != 'StructName':
             df[c] = pd.to_numeric(df[c], errors='coerce')
+    if scale != 1.0:
+        for c in INTENSITY_COLUMNS:
+            if c in df.columns:
+                df[c] = df[c] / scale
     return df
 
 
@@ -150,15 +191,17 @@ def file_entities(dat_file: str) -> dict:
     :param dat_file: fullpath or name of the .dat file
     :type dat_file: str
 
-    :return: entities (e.g. ``{'sub': '01', 'ses': '1', 'acq': 'axial', 'suffix': 'FA'}``)
+    :return: entities, suffix and segmentation (e.g. ``{'sub': '01', 'ses': '1', 'acq': 'axial', 'suffix': 'FA', 'seg': 'wmparc'}``)
     :rtype: dict
     """
     name = os.path.basename(dat_file)
-    if name.endswith(DAT_SUFFIX):
-        name = name[:-len(DAT_SUFFIX)]
-    else:
-        name = os.path.splitext(name)[0]
+    if name.endswith('.dat'):
+        name = name[:-len('.dat')]
     parts = name.split('_')
+    #compute_segstats names files <input name>_<segmentation>.dat; segmentation names have no '_' or '-'
+    seg = None
+    if len(parts) > 1 and '-' not in parts[-1]:
+        seg = parts.pop()
     labels = {}
     for p in parts[:-1]:
         if '-' in p:
@@ -171,6 +214,7 @@ def file_entities(dat_file: str) -> dict:
         labels['suffix'] = None
     else:
         labels['suffix'] = last
+    labels['seg'] = seg
     return labels
 
 
@@ -207,7 +251,8 @@ def organize_segstats(dat_globs: list, out_dir: str, prefix: str = 'segstats', p
 
     * ``<prefix>_long.csv``: one row per file and region, with every mri_segstats column
     * ``<prefix>_<metric>_<stat>.csv`` for each metric (BIDS suffix of the .dat file, e.g. FA, MD,
-      cbf) and statistic: one row per participant, session and any other entity that varies
+      cbf) and statistic (``<prefix>_<metric>_<seg>_<stat>.csv`` for a segmentation other than
+      aparc+aseg, e.g. ``dti_FA_wmparc_Mean.csv``): one row per participant, session and any other entity that varies
       (run, acq, task, desc ...), one column per region, with the participants.tsv columns in front
     * ``<prefix>_<metric>_<stat>_<split_by>-<value>.csv`` for each value of ``split_by``
 
@@ -262,13 +307,14 @@ def organize_segstats(dat_globs: list, out_dir: str, prefix: str = 'segstats', p
             print(f"WARNING: no regions in {f}")
             continue
         for k in labels:
-            if k not in SKIP_ENTITIES + ['suffix'] and k not in entityOrder:
+            if k not in SKIP_ENTITIES + ['suffix', 'seg'] and k not in entityOrder:
                 entityOrder.append(k)
         df.insert(0, 'participant_id', 'sub-' + labels['sub'])
         df.insert(1, 'session', 'ses-' + labels['ses'] if 'ses' in labels else None)
-        for i, k in enumerate([k for k in labels if k not in SKIP_ENTITIES + ['suffix']]):
+        for i, k in enumerate([k for k in labels if k not in SKIP_ENTITIES + ['suffix', 'seg']]):
             df.insert(2 + i, k, labels[k])
         df.insert(2, 'metric', labels['suffix'])
+        df.insert(3, 'seg', labels['seg'])
         df['file'] = os.path.basename(f)
         ls_df.append(df)
 
@@ -293,7 +339,7 @@ def organize_segstats(dat_globs: list, out_dir: str, prefix: str = 'segstats', p
     written = []
 
     idCols = ['participant_id', 'session'] + [k for k in entityOrder if k in df_long.columns]
-    longCols = idCols + ['metric'] + [c for c in df_long.columns if c not in idCols + ['metric']]
+    longCols = idCols + ['metric', 'seg'] + [c for c in df_long.columns if c not in idCols + ['metric', 'seg']]
     longFile = os.path.join(out_dir, prefix + '_long.csv')
     _write_csv(df_long[longCols], longFile)
     written.append(longFile)
@@ -301,14 +347,15 @@ def organize_segstats(dat_globs: list, out_dir: str, prefix: str = 'segstats', p
     #keep the region columns in segmentation order
     regionOrder = df_long.sort_values('SegId' if 'SegId' in df_long.columns else 'StructName')['StructName'].drop_duplicates().tolist()
 
-    for metric, df_metric in df_long.groupby('metric', sort=False, dropna=False):
+    #one set of wide tables per segmentation and metric
+    for (seg, metric), df_metric in df_long.groupby(['seg', 'metric'], sort=False, dropna=False):
         #index on the entities that are present for this metric
         index = [c for c in idCols if df_metric[c].notna().any()]
         df_metric = df_metric.copy()
         df_metric[index] = df_metric[index].fillna('n/a')
         dup = df_metric.duplicated(subset=index + ['StructName'], keep=False)
         if dup.any():
-            print(f"WARNING: more than one file for the same participant/session/region in metric {metric}; keeping the first:")
+            print(f"WARNING: more than one file for the same participant/session/region in metric {metric} ({seg}); keeping the first:")
             for f in sorted(df_metric.loc[dup, 'file'].unique()):
                 print(f"\t{f}")
 
@@ -324,7 +371,9 @@ def organize_segstats(dat_globs: list, out_dir: str, prefix: str = 'segstats', p
                 front = list(dict.fromkeys(c for c in [split_by, 'group'] if c and c in wide.columns))
                 wide = wide[front + [c for c in wide.columns if c not in front]]
 
-            base = prefix + (f'_{_safe(metric)}' if metric and str(metric) != 'nan' else '') + f'_{_safe(stat)}'
+            #the segmentation is named in the file unless it is the default aparc+aseg, e.g. dti_FA_wmparc_Mean.csv
+            base = prefix + (f'_{_safe(metric)}' if metric and str(metric) != 'nan' else '') \
+                + (f'_{_safe(seg)}' if seg and str(seg) != 'nan' and seg != DEFAULT_SEG else '') + f'_{_safe(stat)}'
             outFile = os.path.join(out_dir, base + '.csv')
             _write_csv(wide, outFile)
             written.append(outFile)
