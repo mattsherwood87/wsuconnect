@@ -25,6 +25,8 @@ parser.add_argument('--participants', action='store', dest="PARTICIPANTS", help=
 parser.add_argument('--stat', action='append', dest="STAT", help="mri_segstats column(s) to put in the wide tables (default: Mean); repeat for more, e.g. --stat Mean --stat StdDev", default=None)
 parser.add_argument('--include', action='store', dest="INCLUDE", help="only keep regions whose name matches this regular expression (e.g. 'ctx' for cortical regions)", default=None)
 parser.add_argument('--exclude', action='store', dest="EXCLUDE", help="drop regions whose name matches this regular expression (e.g. 'Unknown|Ventricle')", default=None)
+parser.add_argument('--include-for', nargs=2, action='append', metavar=('SEG','REGEX'), dest="INCLUDEFOR", help="like --include, for one segmentation only, e.g. --include-for wmparc wm- --include-for aparc+aseg ctx; repeat for more", default=None)
+parser.add_argument('--exclude-for', nargs=2, action='append', metavar=('SEG','REGEX'), dest="EXCLUDEFOR", help="like --exclude, for one segmentation only; repeat for more", default=None)
 parser.add_argument('--split-by', action='store', dest="SPLITBY", help="participants.tsv column (e.g. group); also write one wide table per value of this column", default=None)
 
 
@@ -96,8 +98,21 @@ def segstats_dat_globs(data_dir: str, entry: dict) -> list:
     :return: glob patterns, e.g. ``<data_dir>/derivatives/sub-*/ses-*/dwi/*_space-FST1w_FA_aparc+aseg.dat``
     :rtype: list
     """
-    return [os.path.join(data_dir, 'derivatives', 'sub-*', 'ses-*', entry['type'], dat_name_pattern(regex[-1], entry.get('seg', DEFAULT_SEG)))
-            for _, regex in segstats_patterns(entry)]
+    return [os.path.join(data_dir, 'derivatives', 'sub-*', 'ses-*', entry['type'], dat_name_pattern(regex[-1], seg))
+            for seg in segstats_segs(entry) for _, regex in segstats_patterns(entry)]
+
+
+def segstats_segs(entry: dict) -> list:
+    """
+    Read the optional ``seg`` of one compute_segstats input JSON entry: one FreeSurfer
+    segmentation name or a list, e.g. ``"seg": ["aparc+aseg", "wmparc"]`` for cortical (gray
+    matter) and white-matter regions from one run. Defaults to ``["aparc+aseg"]``.
+
+    :return: segmentation names
+    :rtype: list
+    """
+    seg = entry.get('seg') or DEFAULT_SEG
+    return [seg] if isinstance(seg, str) else list(seg)
 
 
 def segstats_multiplier(entry: dict, metric: str = None) -> float:
@@ -126,6 +141,8 @@ def organize_options(entry: dict) -> dict:
     """
     Read the optional ``organize`` block of one compute_segstats input JSON entry, e.g.
     ``"organize": {"stat": ["Mean"], "include": "ctx", "exclude": null, "split_by": "group"}``.
+    ``include`` and ``exclude`` may also give one regular expression per segmentation, e.g.
+    ``"include": {"aparc+aseg": "ctx", "wmparc": "wm-"}``.
 
     :return: keyword arguments for :func:`organize_segstats`
     :rtype: dict
@@ -238,18 +255,37 @@ def _write_csv(df: pd.DataFrame, out_file: str):
     print(f"SUCCESS: wrote {out_file}")
 
 
+def _named_seg(seg) -> bool:
+    #the segmentation goes in output file names unless it is the default aparc+aseg
+    return bool(seg) and str(seg) != 'nan' and seg != DEFAULT_SEG
+
+
+def _region_match(df: pd.DataFrame, spec, default: bool) -> pd.Series:
+    #regions matching spec: one regular expression, or a dict of one per segmentation
+    #(rows of a segmentation missing from the dict get default)
+    if isinstance(spec, str):
+        return df['StructName'].str.contains(spec, regex=True, na=False)
+    match = pd.Series(default, index=df.index)
+    for seg, regex in spec.items():
+        rows = df['seg'] == seg
+        if regex:
+            match[rows] = df.loc[rows, 'StructName'].str.contains(regex, regex=True, na=False)
+    return match
+
+
 def _safe(s) -> str:
     return re.sub(r'[^A-Za-z0-9-]', '', str(s))
 
 
 # *******************  MAIN  ********************
-def organize_segstats(dat_globs: list, out_dir: str, prefix: str = 'segstats', participants_tsv: str = None, stats: list = None, include: str = None, exclude: str = None, split_by: str = None) -> list:
+def organize_segstats(dat_globs: list, out_dir: str, prefix: str = 'segstats', participants_tsv: str = None, stats: list = None, include: str | dict = None, exclude: str | dict = None, split_by: str = None) -> list:
     """
     Combine mri_segstats summary (.dat) files from every participant and session into group tables.
 
     Writes to ``out_dir``:
 
     * ``<prefix>_long.csv``: one row per file and region, with every mri_segstats column
+      (``<prefix>_<seg>_long.csv`` for a segmentation other than aparc+aseg)
     * ``<prefix>_<metric>_<stat>.csv`` for each metric (BIDS suffix of the .dat file, e.g. FA, MD,
       cbf) and statistic (``<prefix>_<metric>_<seg>_<stat>.csv`` for a segmentation other than
       aparc+aseg, e.g. ``dti_FA_wmparc_Mean.csv``): one row per participant, session and any other entity that varies
@@ -271,11 +307,12 @@ def organize_segstats(dat_globs: list, out_dir: str, prefix: str = 'segstats', p
     :param stats: mri_segstats columns for the wide tables, defaults to ['Mean']
     :type stats: list, optional
 
-    :param include: keep only regions matching this regular expression, defaults to None
-    :type include: str, optional
+    :param include: keep only regions matching this regular expression, or a dict of one regular
+        expression per segmentation (e.g. ``{'aparc+aseg': 'ctx', 'wmparc': 'wm-'}``), defaults to None
+    :type include: str | dict, optional
 
-    :param exclude: drop regions matching this regular expression, defaults to None
-    :type exclude: str, optional
+    :param exclude: drop regions matching this regular expression (or a dict per segmentation), defaults to None
+    :type exclude: str | dict, optional
 
     :param split_by: participants.tsv column to also write one table per value of, defaults to None
     :type split_by: str, optional
@@ -324,9 +361,9 @@ def organize_segstats(dat_globs: list, out_dir: str, prefix: str = 'segstats', p
     df_long = pd.concat(ls_df, ignore_index=True)
 
     if include:
-        df_long = df_long[df_long['StructName'].str.contains(include, regex=True, na=False)]
+        df_long = df_long[_region_match(df_long, include, True)]
     if exclude:
-        df_long = df_long[~df_long['StructName'].str.contains(exclude, regex=True, na=False)]
+        df_long = df_long[~_region_match(df_long, exclude, False)]
 
     if df_participants is not None:
         keep = df_long['participant_id'].isin(df_participants['participant_id'])
@@ -340,9 +377,10 @@ def organize_segstats(dat_globs: list, out_dir: str, prefix: str = 'segstats', p
 
     idCols = ['participant_id', 'session'] + [k for k in entityOrder if k in df_long.columns]
     longCols = idCols + ['metric', 'seg'] + [c for c in df_long.columns if c not in idCols + ['metric', 'seg']]
-    longFile = os.path.join(out_dir, prefix + '_long.csv')
-    _write_csv(df_long[longCols], longFile)
-    written.append(longFile)
+    for seg, df_seg in df_long.groupby('seg', sort=False, dropna=False):
+        longFile = os.path.join(out_dir, prefix + (f'_{_safe(seg)}' if _named_seg(seg) else '') + '_long.csv')
+        _write_csv(df_seg[longCols], longFile)
+        written.append(longFile)
 
     #keep the region columns in segmentation order
     regionOrder = df_long.sort_values('SegId' if 'SegId' in df_long.columns else 'StructName')['StructName'].drop_duplicates().tolist()
@@ -373,7 +411,7 @@ def organize_segstats(dat_globs: list, out_dir: str, prefix: str = 'segstats', p
 
             #the segmentation is named in the file unless it is the default aparc+aseg, e.g. dti_FA_wmparc_Mean.csv
             base = prefix + (f'_{_safe(metric)}' if metric and str(metric) != 'nan' else '') \
-                + (f'_{_safe(seg)}' if seg and str(seg) != 'nan' and seg != DEFAULT_SEG else '') + f'_{_safe(stat)}'
+                + (f'_{_safe(seg)}' if _named_seg(seg) else '') + f'_{_safe(stat)}'
             outFile = os.path.join(out_dir, base + '.csv')
             _write_csv(wide, outFile)
             written.append(outFile)
@@ -396,6 +434,8 @@ if __name__ == '__main__':
     The entry point of this program for command-line utilization.
     """
     options = parser.parse_args()
-    out = organize_segstats(options.DATGLOB, options.OUTDIR, prefix=options.PREFIX, participants_tsv=options.PARTICIPANTS, stats=options.STAT, include=options.INCLUDE, exclude=options.EXCLUDE, split_by=options.SPLITBY)
+    include = dict(options.INCLUDEFOR) if options.INCLUDEFOR else options.INCLUDE
+    exclude = dict(options.EXCLUDEFOR) if options.EXCLUDEFOR else options.EXCLUDE
+    out = organize_segstats(options.DATGLOB, options.OUTDIR, prefix=options.PREFIX, participants_tsv=options.PARTICIPANTS, stats=options.STAT, include=include, exclude=exclude, split_by=options.SPLITBY)
     if not out:
         sys.exit(1)
