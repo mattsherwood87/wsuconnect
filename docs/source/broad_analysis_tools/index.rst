@@ -297,6 +297,21 @@ connect_dti_flirt.py
 
 .. connect-cli:: wsuconnect.connect_dti_flirt
 
+.. _connect_enigma_roi_python:
+
+connect_enigma_roi.py
+---------------------
+
+Runs the `ENIGMA-DTI protocol <https://enigma.ini.usc.edu/protocols/dti-protocols/>`_ on the dtifit outputs of
+:ref:`connect_dti_preprocess.py <connect_dti_preprocess_python>`: each FA image is registered to the ENIGMA-DTI FA
+template, FA, MD, AD and RD are projected onto the ENIGMA skeleton, and the mean of each map is written for each
+JHU white matter region. The ENIGMA-DTI files (``ENIGMA_DTI_FA.nii.gz``, ``ENIGMA_DTI_FA_mask.nii.gz``,
+``ENIGMA_DTI_FA_skeleton_mask.nii.gz``, ``ENIGMA_DTI_FA_skeleton_mask_dst.nii.gz``,
+``JHU-WhiteMatter-labels-1mm.nii.gz`` and ``ENIGMA_look_up_table.txt``) are read from ``wsuconnect/data/enigma``.
+Group tables are written to ``derivatives/group_dwi``.
+
+.. connect-cli:: wsuconnect.connect_enigma_roi
+
 .. _connect_slicer_python:
 
 connect_slicer.py
