@@ -37,7 +37,9 @@ def compute_segstats(in_file: str, in_seg: str, out_dir: str, overwrite: str=Fal
     if 'space-' not in os.path.basename(in_file):
         raise ValueError(f"input file has no space- entity, cannot name the resampled file: {in_file}")
     outFile = os.path.join(os.path.dirname(in_file),os.path.basename(in_file).replace('space-','space-FS'))
-    datFile = os.path.join(out_dir,os.path.basename(outFile).replace('.nii.gz','_aparc+aseg.dat'))
+    #name the .dat after the segmentation, e.g. _aparc+aseg.dat or _wmparc.dat
+    segName = os.path.basename(in_seg).replace('.nii.gz','').replace('.mgz','')
+    datFile = os.path.join(out_dir,os.path.basename(outFile).replace('.nii.gz',f'_{segName}.dat'))
     targFile = os.path.join(os.path.dirname(in_seg),'T1.mgz')
 
     #resample the input to the FreeSurfer T1.mgz grid; write to a temporary name first

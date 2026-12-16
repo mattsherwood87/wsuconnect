@@ -6,6 +6,7 @@
 #
 # Modified on 7 Feb 2024 - added condor job support
 # Modified on 16 Dec 2026 - several metrics per input type ("metrics" in the input JSON) and --organize
+#                         - "seg" in the input JSON selects the FreeSurfer segmentation (aparc+aseg default, or wmparc)
 
 import os
 # import pymysql
@@ -31,13 +32,13 @@ from wsuconnect.support_tools.organize_segstats import segstats_patterns, segsta
 
 # GLOBAL INFO
 #versioning
-VERSION = '3.1.0'
+VERSION = '3.2.0'
 DATE = '16 December 2026'
 
 
 # ******************* PARSE COMMAND LINE ARGUMENTS ********************
 #input argument parser
-parser = argparse.ArgumentParser(description="Compute segmentation statistics (CBF, APT, DTI, fMRI or T1w) within FreeSurfer aparc+aseg regions, as defined in the project's compute_segstats_input.json.")
+parser = argparse.ArgumentParser(description="Compute segmentation statistics (CBF, APT, DTI, fMRI or T1w) within FreeSurfer aparc+aseg (or wmparc white-matter) regions, as defined in the project's compute_segstats_input.json.")
 
 parser.add_argument('-p','--project', required=True, action="store", dest="PROJECT", help="select a project (project identifier in credentials.json)", default=None)
 parser.add_argument('--cbf', action="store_true", dest="cbf", help="Compute segstats for CBF")
@@ -140,25 +141,34 @@ if __name__ == '__main__':
     if 'discard' in df_participants.columns:
         df_participants = df_participants[~df_participants['discard']]
 
-    #find every aparc+aseg segmentation and group them by subject and session
-    allSegsToProcess = st.mysql.sql_query(searchtable=st.creds.searchTable,regex='aseg.mgz',searchcol='filename',progress=False,inclusion=["aparc+"],exclusion=['DKTatlas','a2009s','a2005'])
-    d_segs = {}
-    for asegToProcess in sorted(allSegsToProcess):
-        if 'fsaverage' in asegToProcess:
-            continue
-        st.subject.get_id(asegToProcess)
-        d_segs.setdefault(st.subject.id, {}).setdefault(st.subject.sesNum, []).append(asegToProcess)
+    #find every segmentation used by the selected input types ("seg" in the input JSON,
+    #default aparc+aseg) and group them by segmentation, subject and session
+    d_segsByName = {}
+    for segName in sorted(set(segstatsInput[t].get('seg','aparc+aseg') for t in ls_inputType)):
+        segRegex = '^' + segName.replace('.','[.]').replace('+','[+]') + '[.]mgz$'
+        allSegsToProcess = st.mysql.sql_query(searchtable=st.creds.searchTable,regex=segRegex,searchcol='filename',progress=False)
+        d_segsByName[segName] = {}
+        for asegToProcess in sorted(allSegsToProcess):
+            if 'fsaverage' in asegToProcess or os.path.basename(asegToProcess) != segName + '.mgz':
+                continue
+            st.subject.get_id(asegToProcess)
+            d_segsByName[segName].setdefault(st.subject.id, {}).setdefault(st.subject.sesNum, []).append(asegToProcess)
+        print(f"found {sum(len(v) for d in d_segsByName[segName].values() for v in d.values())} {segName}.mgz segmentations")
+    subIds = sorted(set(s for d in d_segsByName.values() for s in d))
 
     #expand each input type into one search pattern per metric
     segstatsPatterns = {inputType: segstats_patterns(segstatsInput[inputType]) for inputType in ls_inputType}
 
     segstats_flag = False
-    for subId in sorted(d_segs.keys()):
-        d_subSegs = d_segs[subId]
-        ls_subSegs = [s for segs in d_subSegs.values() for s in segs]
+    for subId in subIds:
 
         #loop over all provided imaging types
         for inputType in ls_inputType:
+            segName = segstatsInput[inputType].get('seg','aparc+aseg')
+            d_subSegs = d_segsByName[segName].get(subId, {})
+            ls_subSegs = [s for segs in d_subSegs.values() for s in segs]
+            if not ls_subSegs:
+                continue
 
             #find the input files for every session of this subject (one search per metric, e.g. FA, MD, AD, RD)
             inTargFiles = []
@@ -176,14 +186,14 @@ if __name__ == '__main__':
                 if st.subject.discard:
                     continue
 
-                #pair the input file with the aparc+aseg from the same session,
-                #or with the subject's only aparc+aseg when FreeSurfer was not run sessionwise
+                #pair the input file with the segmentation from the same session,
+                #or with the subject's only segmentation when FreeSurfer was not run sessionwise
                 if st.subject.sesNum in d_subSegs and len(d_subSegs[st.subject.sesNum]) == 1:
                     asegToProcess = d_subSegs[st.subject.sesNum][0]
                 elif len(ls_subSegs) == 1:
                     asegToProcess = ls_subSegs[0]
                 else:
-                    print(f"\tWARNING: no unique aparc+aseg.mgz for sub-{st.subject.id} ses-{st.subject.sesNum}, skipping {inTargFile}")
+                    print(f"\tWARNING: no unique {segName}.mgz for sub-{st.subject.id} ses-{st.subject.sesNum}, skipping {inTargFile}")
                     for s in ls_subSegs:
                         print(f"\t\tfound: {s}")
                     continue
