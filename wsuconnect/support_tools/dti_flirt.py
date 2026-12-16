@@ -17,7 +17,6 @@ import copy
 import json
 import os
 import sys
-import tempfile
 from glob import glob
 
 
@@ -182,13 +181,19 @@ def dti_flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str=None, overwrite: bo
     else:
         print(f"WARNING: {l1} not found, AD and RD not computed")
 
-    fd, tmp = tempfile.mkstemp(prefix='dti_flirt_', suffix='.json')
-    try:
-        with os.fdopen(fd, 'w') as fp:
-            json.dump(flirt_params_for(IN_FILE, params), fp, indent=4)
-        return flirt(IN_FILE, DATA_DIR, tmp, overwrite=overwrite, progress=progress)
-    finally:
-        os.remove(tmp)
+    #the per-session control file goes in the session's output folder (bind-mounted project storage), never in
+    #the container's or condor's local scratch; it is kept as a record of the settings used
+    from wsuconnect.support_tools.flirt import parse_bids, build_bids
+    labels = parse_bids(IN_FILE)
+    outDir = os.path.join(os.path.abspath(DATA_DIR), 'derivatives', f"sub-{labels['subject']}",
+                          *([f"ses-{labels['session']}"] if labels.get('session') else []),
+                          params['main_image_params']['output_bids_location'])
+    os.makedirs(outDir, exist_ok=True)
+    keep = {k: v for k, v in labels.items() if k in ('subject', 'session', 'acquisition', 'direction', 'run')}
+    sessionControl = os.path.join(outDir, build_bids({**keep, 'description': 'flirtinput', 'suffix': 'S0', 'extension': 'json'}))
+    with open(sessionControl, 'w') as fp:
+        json.dump(flirt_params_for(IN_FILE, params), fp, indent=4)
+    return flirt(IN_FILE, DATA_DIR, sessionControl, overwrite=overwrite, progress=progress)
 
 
 if __name__ == '__main__':
