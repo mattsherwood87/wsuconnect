@@ -724,7 +724,11 @@ def registration_metrics(moving_file: str, ref_file: str, mask_file: str=None) -
     if mov.ndim == 4:
         mov = mov[..., 0]
     ref = np.asanyarray(nib.load(ref_file).dataobj, dtype=np.float32)
-    brain = np.asanyarray(nib.load(mask_file).dataobj) > 0 if mask_file else ref > np.percentile(ref, 50)
+    if mask_file:
+        brain = np.asanyarray(nib.load(mask_file).dataobj) > 0
+    else:
+        #no mask: keep the bright head/brain, not the background (the median of a 256^3 T1.mgz is 0)
+        brain = ref > 0.2 * np.percentile(ref[ref > 0], 98) if (ref > 0).any() else ref > 0
     fov = np.isfinite(mov) & (mov != 0)
     m = brain & fov
     out = {'coverage': round(float(m.sum() / max(brain.sum(), 1)), 4), 'correlation': None, 'nmi': None}
@@ -1084,7 +1088,10 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
         sections = []
         metrics = {'T1w': registration_metrics(regT1, anat['t1w'], anat['mask'])}
         if regFS:
-            metrics['FST1w'] = registration_metrics(regFS, fs['t1'], None)
+            #FreeSurfer's skull-stripped brainmask.mgz (or aparc+aseg) as the brain, like the nipreps mask for T1w
+            fsMask = next((m for m in (os.path.join(fs['subject_dir'], 'mri', 'brainmask.mgz'),
+                                       os.path.join(fs['subject_dir'], 'mri', 'aparc+aseg.mgz')) if os.path.isfile(m)), None)
+            metrics['FST1w'] = registration_metrics(regFS, fs['t1'], fsMask)
         if anat['dseg']:
             contour = _binary(anat['dseg'][0], os.path.join(work, 'wm.nii.gz'), labels=anat['dseg'][1])
             contourText = 'Red line: white matter boundary from the nipreps segmentation'
