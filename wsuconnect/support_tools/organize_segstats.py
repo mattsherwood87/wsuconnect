@@ -31,6 +31,7 @@ parser.add_argument('--split-by', action='store', dest="SPLITBY", help="particip
 DEFAULT_SEG = 'aparc+aseg'
 DEFAULT_COLUMNS = ['Index','SegId','NVoxels','Volume_mm3','StructName','Mean','StdDev','Min','Max','Range']
 SKIP_ENTITIES = ['sub','ses','space']
+INTENSITY_COLUMNS = ['Mean','StdDev','Min','Max','Range']
 
 
 def segstats_patterns(entry: dict) -> list:
@@ -99,6 +100,28 @@ def segstats_dat_globs(data_dir: str, entry: dict) -> list:
             for _, regex in segstats_patterns(entry)]
 
 
+def segstats_multiplier(entry: dict, metric: str = None) -> float:
+    """
+    Read the optional ``mul`` of one compute_segstats input JSON entry: one number for every
+    metric, or one per metric, e.g. ``"mul": {"MD": 1000, "AD": 1000, "RD": 1000}``.
+    mri_segstats writes 4 decimals, so diffusivities around 0.0008 mm2/s need ``1000`` to keep
+    their precision; the organizer divides it back out.
+
+    :param entry: one input type from the compute_segstats input JSON
+    :type entry: dict
+
+    :param metric: metric name from ``metrics``, defaults to None
+    :type metric: str, optional
+
+    :return: the multiplier, or None when not set
+    :rtype: float
+    """
+    mul = entry.get('mul')
+    if isinstance(mul, dict):
+        mul = mul.get(metric) if metric else None
+    return float(mul) if mul else None
+
+
 def organize_options(entry: dict) -> dict:
     """
     Read the optional ``organize`` block of one compute_segstats input JSON entry, e.g.
@@ -116,7 +139,10 @@ def organize_options(entry: dict) -> dict:
 
 def read_segstats_dat(dat_file: str) -> pd.DataFrame:
     """
-    Read an mri_segstats summary file. Column names come from its ``# ColHeaders`` line.
+    Read an mri_segstats summary file. Column names come from its ``# ColHeaders`` line. When
+    mri_segstats ran with ``--mul`` (or ``--div``), as recorded on its ``# cmdline`` line, the
+    intensity columns (Mean, StdDev, Min, Max, Range) are divided back to the image's own units,
+    which keeps the precision of small values such as MD/AD/RD (mri_segstats writes 4 decimals).
 
     :param dat_file: fullpath to the .dat file
     :type dat_file: str
@@ -126,6 +152,7 @@ def read_segstats_dat(dat_file: str) -> pd.DataFrame:
     """
     columns = None
     rows = []
+    scale = 1.0
     with open(dat_file) as f:
         for line in f:
             line = line.strip()
@@ -134,6 +161,12 @@ def read_segstats_dat(dat_file: str) -> pd.DataFrame:
             if line.startswith('#'):
                 if line.startswith('# ColHeaders'):
                     columns = line.split()[2:]
+                elif line.startswith('# cmdline'):
+                    parts = line.split()
+                    if '--mul' in parts:
+                        scale *= float(parts[parts.index('--mul') + 1])
+                    if '--div' in parts:
+                        scale /= float(parts[parts.index('--div') + 1])
                 continue
             rows.append(line.split())
     if columns is None:
@@ -144,6 +177,10 @@ def read_segstats_dat(dat_file: str) -> pd.DataFrame:
     for c in df.columns:
         if c != 'StructName':
             df[c] = pd.to_numeric(df[c], errors='coerce')
+    if scale != 1.0:
+        for c in INTENSITY_COLUMNS:
+            if c in df.columns:
+                df[c] = df[c] / scale
     return df
 
 

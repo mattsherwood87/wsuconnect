@@ -6,6 +6,7 @@
 #
 # Modified on 7 Feb 2024 - added condor job support
 # Modified on 16 Dec 2026 - several metrics per input type ("metrics" in the input JSON) and --organize
+#                         - "mul" in the input JSON keeps the precision of small values (MD/AD/RD)
 #                         - "seg" in the input JSON selects the FreeSurfer segmentation (aparc+aseg default, or wmparc)
 
 import os
@@ -26,7 +27,7 @@ import re
 # sys.path.append(REALPATH)
 
 import wsuconnect.support_tools as st
-from wsuconnect.support_tools.organize_segstats import segstats_patterns, segstats_dat_globs, organize_options
+from wsuconnect.support_tools.organize_segstats import segstats_patterns, segstats_dat_globs, organize_options, segstats_multiplier
 
 
 
@@ -172,10 +173,14 @@ if __name__ == '__main__':
 
             #find the input files for every session of this subject (one search per metric, e.g. FA, MD, AD, RD)
             inTargFiles = []
+            d_fileMul = {}
             for metric, regex in segstatsPatterns[inputType]:
                 searchPath = os.path.join(st.creds.dataDir,'derivatives','sub-' + subId,'ses-*',*regex)
                 print(searchPath)
-                inTargFiles.extend(f for f in glob(searchPath) if 'space-FS' not in os.path.basename(f))
+                found = [f for f in glob(searchPath) if 'space-FS' not in os.path.basename(f)]
+                inTargFiles.extend(found)
+                #optional multiplier ("mul") so mri_segstats keeps the precision of small values (MD/AD/RD)
+                d_fileMul.update({f: segstats_multiplier(segstatsInput[inputType],metric) for f in found})
             inTargFiles = sorted(set(inTargFiles))
             print(len(inTargFiles))
 
@@ -203,6 +208,8 @@ if __name__ == '__main__':
 
                 if options.SUBMIT:
                     argStr = f'--in-file {inTargFile} --seg {asegToProcess} --out-dir {outDir}'
+                    if d_fileMul.get(inTargFile):
+                        argStr += f' --mul {d_fileMul[inTargFile]:g}'
                     if options.OVERWRITE:
                         argStr += ' --overwrite'
                     #name each argument so condor writes a separate .output/.error/.log per input file
@@ -212,7 +219,7 @@ if __name__ == '__main__':
                     if options.progress:
                         print('Added job for mri_segstats for ' + inTargFile)
                 else:
-                    st.compute_segstats(inTargFile,asegToProcess,outDir,options.OVERWRITE)
+                    st.compute_segstats(inTargFile,asegToProcess,outDir,options.OVERWRITE,d_fileMul.get(inTargFile))
 
     #combine the .dat files into group tables
     if options.ORGANIZE:
