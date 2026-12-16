@@ -45,6 +45,8 @@ _FLIRT_ARGS = {'cost': '-cost', 'cost_func': '-searchcost', 'searchcost': '-sear
                'coarse_search': '-coarsesearch', 'fine_search': '-finesearch', 'no_search': '-nosearch'}
 
 #interpolation name -> spline order for nitransforms
+_DATA_DIR = None
+
 _ORDER = {'nearest': 0, 'nearestneighbour': 0, 'linear': 1, 'trilinear': 1, 'cubic': 3, 'spline': 3}
 
 _DEFAULTS = {
@@ -404,6 +406,8 @@ def fsl_anat(data_dir: str, params: dict, subject: str, session: str=None, overw
 def _templateflow_ref(space: str, resolution: str=None) -> str:
     """Fallback standard-space grid from TemplateFlow when the nipreps space-<space> T1w is missing."""
     try:
+        #keep TemplateFlow's cache on the shared storage unless TEMPLATEFLOW_HOME is already set
+        os.environ.setdefault('TEMPLATEFLOW_HOME', os.path.join(_DATA_DIR or '.', 'code', 'templateflow'))
         from templateflow import api as tflow
         kw = {'suffix': 'T1w', 'desc': None, 'extension': '.nii.gz'}
         if resolution:
@@ -805,7 +809,6 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
     """
     import datetime
     import shutil
-    import tempfile
     import nitransforms as nt
 
     params = load_control_file(CONTROL_FILE)
@@ -815,8 +818,10 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
         print(f"flirt.py version {VERSION} dated {DATE}, running @ {datetime.datetime.now():%m-%d-%Y %H:%M:%S}")
         print(f"Main image: {IN_FILE}")
 
+    global _DATA_DIR
     IN_FILE = os.path.abspath(IN_FILE)
     DATA_DIR = os.path.abspath(DATA_DIR)
+    _DATA_DIR = DATA_DIR
     if not os.path.isfile(IN_FILE):
         raise FileNotFoundError(IN_FILE)
 
@@ -868,7 +873,11 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
         if progress:
             print(f"Secondary image: {sec[0]}")
 
-    work = tempfile.mkdtemp(prefix='connect_flirt_')
+    #scratch files stay in the (bind-mounted) output folder, never in the container's or node's /tmp or
+    #HTCondor's /var/lib scratch; matplotlib's cache goes there too, since $HOME may not be writable in docker
+    work = os.path.join(outDir, f".flirt_work_{os.getpid()}")
+    os.makedirs(work, exist_ok=True)
+    os.environ['MPLCONFIGDIR'] = os.path.join(work, 'matplotlib')
     files = {}
     try:
         # ---------------- 1. registration volume (+ BET) ----------------
