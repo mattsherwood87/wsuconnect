@@ -104,7 +104,10 @@ if __name__ == '__main__':
                                                          docker_image='wsuconnect/neuro:docker',
                                                          docker_mount_if=st.creds.dockerMountIf,
                                                          request_cpus=1,
-                                                         request_memory='8g')
+                                                         request_memory='8g',
+                                                         #run flirt.py where it is (on the /resshare mount) instead of
+                                                         #a copy in HTCondor's /var/lib/condor/execute scratch
+                                                         extra_lines=['transfer_executable = False'])
 
             argStr = f"--in-file {f} --data-dir {st.creds.dataDir} --control-file {controlFile}"
             if options.OVERWRITE:
