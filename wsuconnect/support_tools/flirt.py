@@ -54,6 +54,7 @@ _DEFAULTS = {
     'standard_params': [{'space': 'MNI152NLin2009cAsym', 'resolution': '2'}],
     'flirt_params': {'cost': 'corratio', 'dof': 6, 'searchr_x': [-30, 30], 'searchr_y': [-30, 30], 'searchr_z': [-30, 30]},
     'qc': {'slices': 7},
+    'freesurfer': {'subjects_dir': os.path.join('derivatives', 'sourcedata', 'freesurfer')},
 }
 
 
@@ -240,6 +241,51 @@ def find_anat(data_dir: str, nipreps_dir: str, subject: str, session: str=None, 
             out['standard'][space] = {'xfm': xfm, 'ref': ref, 'mask': stdMask, 'dseg': stdDseg, 'resolution': res}
         return out
     return None
+
+
+def find_freesurfer(data_dir: str, subjects_dir: str, subject: str, session: str=None, anat_dir: str=None) -> dict:
+    """
+    Locate the FreeSurfer conformed T1 (``mri/T1.mgz``, the grid of aparc+aseg.mgz) and the nipreps
+    ``from-T1w_to-fsnative_mode-image_xfm.txt`` for one subject (and session).
+
+    The FreeSurfer subject folder is chosen like the anatomy in :func:`find_anat`: a folder named for this
+    session (e.g. ``sub-01_ses-1``) first, then ``sub-01``, then the subject's only folder.
+
+    :param data_dir: fullpath to the project's data directory
+    :type data_dir: str
+
+    :param subjects_dir: FreeSurfer SUBJECTS_DIR, relative to data_dir (e.g. ``derivatives/sourcedata/freesurfer``)
+    :type subjects_dir: str
+
+    :param subject: subject label, without sub-
+    :type subject: str
+
+    :param session: session label, without ses-, defaults to None
+    :type session: str, optional
+
+    :param anat_dir: the nipreps anat folder used for this image (from :func:`find_anat`), defaults to None
+    :type anat_dir: str, optional
+
+    :return: ``t1`` (T1.mgz), ``subject_dir`` and ``xfm`` (or None), or None if no FreeSurfer T1.mgz is found
+    :rtype: dict
+    """
+    root = os.path.join(data_dir, subjects_dir)
+    cands = sorted(d for d in glob(os.path.join(root, f"sub-{subject}*")) if os.path.isfile(os.path.join(d, 'mri', 'T1.mgz'))
+                   and (os.path.basename(d) == f"sub-{subject}" or os.path.basename(d).startswith(f"sub-{subject}_")))
+    fsDir = None
+    if session:
+        fsDir = next((d for d in cands if f"ses-{session}" in os.path.basename(d)), None)
+    if not fsDir:
+        fsDir = next((d for d in cands if os.path.basename(d) == f"sub-{subject}"), None)
+    if not fsDir and len(cands) == 1:
+        fsDir = cands[0]
+    if not fsDir:
+        return None
+    xfm = None
+    if anat_dir:
+        f = sorted(glob(os.path.join(anat_dir, f"sub-{subject}*_from-T1w_to-fsnative_mode-image_xfm.txt")))
+        xfm = f[0] if f else None
+    return {'subject_dir': fsDir, 't1': os.path.join(fsDir, 'mri', 'T1.mgz'), 'xfm': xfm}
 
 
 def _templateflow_ref(space: str, resolution: str=None) -> str:
@@ -438,9 +484,13 @@ def resample(in_file: str, transforms: list, reference: str, out_file: str, orde
                                           prefilter=order > 1).reshape(shape)
     if data.ndim == 3:
         out = out[..., 0]
-    hdr = ref.header.copy()
-    hdr.set_data_dtype(np.float32)
-    out = nib.Nifti1Image(out, ref.affine, hdr)
+    if isinstance(ref, nib.Nifti1Image):
+        hdr = ref.header.copy()
+        hdr.set_data_dtype(np.float32)
+        out = nib.Nifti1Image(out, ref.affine, hdr)
+    else:
+        #e.g. FreeSurfer .mgz reference: keep its grid, write NIfTI
+        out = nib.Nifti1Image(out, ref.affine)
     out.header.set_xyzt_units('mm', 'sec')
     if data.ndim == 4:
         out.header['pixdim'][4] = img.header['pixdim'][4]
@@ -760,6 +810,37 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
             outputs['T1w'].append(out)
             files[f"{os.path.basename(f)} in T1w"] = out
 
+        # FreeSurfer conformed space (aparc+aseg grid), named like connect_compute_segstats outputs
+        regFS = None
+        if params['freesurfer']:
+            fs = find_freesurfer(DATA_DIR, params['freesurfer'].get('subjects_dir', _DEFAULTS['freesurfer']['subjects_dir']), sub, ses, anat['anat_dir'])
+            if not fs:
+                print(f"WARNING: no FreeSurfer mri/T1.mgz for sub-{sub}, skipping FreeSurfer-space outputs")
+            else:
+                if fs['xfm']:
+                    fsChain = [nt.linear.load(fs['xfm'], fmt='itk'), aff]
+                else:
+                    print(f"WARNING: no from-T1w_to-fsnative xfm in {anat['anat_dir']}, assuming T1w and FreeSurfer share scanner coordinates")
+                    fsChain = [aff]
+                if progress:
+                    print(f"FreeSurfer T1: {fs['t1']}")
+                outputs['FST1w'] = []
+                regFS = os.path.join(outDir, build_bids(out_labels(mainOut, {}, space='FST1w', description='ref', extension='nii.gz')))
+                resample(refVol, fsChain, fs['t1'], regFS, order)
+                for f, labels, o in jobs:
+                    out = os.path.join(outDir, build_bids(out_labels(labels, {}, space='FST1w', extension='nii.gz')))
+                    if progress:
+                        print(f"Resampling {os.path.basename(f)} -> {os.path.basename(out)}")
+                    resample(f, fsChain, fs['t1'], out, o)
+                    _write_json(out.replace('.nii.gz', '.json'), {
+                        'Sources': [_source(f, DATA_DIR)],
+                        'SpatialReference': _source(fs['t1'], DATA_DIR),
+                        'Transforms': ([_source(fs['xfm'], DATA_DIR)] if fs['xfm'] else []) + [_source(itkTxt, DATA_DIR)],
+                        'RegistrationVolume': _source(refVol, DATA_DIR),
+                        'Interpolation': {0: 'nearest', 1: 'linear', 3: 'cubic spline'}.get(o, o)})
+                    outputs['FST1w'].append(out)
+                    files[f"{os.path.basename(f)} in FreeSurfer T1 space"] = out
+
         regStd = {}
         for sp in params['standard_params']:
             space, res = sp['space'], sp.get('resolution')
@@ -794,6 +875,8 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
         nSlices = params['qc'].get('slices', 7)
         sections = []
         metrics = {'T1w': registration_metrics(regT1, anat['t1w'], anat['mask'])}
+        if regFS:
+            metrics['FST1w'] = registration_metrics(regFS, fs['t1'], None)
         if anat['dseg']:
             contour = _binary(anat['dseg'], os.path.join(work, 'wm.nii.gz'), labels=[2])
             contourText = 'Red line: white matter boundary from the nipreps segmentation'
@@ -813,6 +896,14 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
             qc_figure([(f"{secName.split('.')[0]} in T1w", reg, 'viridis', anat['t1w'])], contour, png2,
                       os.path.basename(reg), nSlices, cut_extent=reg)
             sections.append((f"{os.path.basename(f)} in T1w", png2, f"Secondary image resampled with the main image's registration. {contourText}."))
+
+        if regFS:
+            aseg = os.path.join(fs['subject_dir'], 'mri', 'aparc+aseg.mgz')
+            fsContour = _binary(aseg, os.path.join(work, 'fs_wm.nii.gz'), labels=[2, 41]) if os.path.isfile(aseg) else None
+            png4 = os.path.join(figDir, build_bids(out_labels(mainOut, {}, space='FST1w', description='coreg', extension='png')))
+            qc_figure([('FreeSurfer T1', fs['t1'], 'gray'), (f'{suffix} in FreeSurfer T1', regFS, 'gray')], fsContour, png4,
+                      f"sub-{sub} {'ses-' + ses if ses else ''}: {suffix} -> FreeSurfer T1 ({os.path.basename(fs['subject_dir'])})", nSlices, cut_extent=regFS)
+            sections.append(('FreeSurfer T1 space (aparc+aseg grid)', png4, "Red line: cerebral white matter from aparc+aseg.mgz, drawn on the FreeSurfer T1 (top) and the registered image (bottom). These space-FST1w files are on the aparc+aseg grid, ready for mri_segstats."))
 
         for space, (reg, ref, stdMask) in regStd.items():
             metrics[space] = registration_metrics(reg, ref, stdMask)
