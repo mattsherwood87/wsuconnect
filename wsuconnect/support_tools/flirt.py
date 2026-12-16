@@ -110,6 +110,15 @@ def build_bids(labels: dict) -> str:
     return name
 
 
+def _is_output(filename: str, wanted: dict) -> bool:
+    """True for files this module writes (resampled space-<label> images, desc-ref registration volumes),
+    so they are not picked up as inputs when the inputs and outputs share a folder (e.g. derivatives/.../dwi)."""
+    labels = parse_bids(filename)
+    if 'space' in labels and 'space' not in wanted:
+        return True
+    return labels.get('description') in ('ref', 'refbrain') and 'description' not in wanted
+
+
 def _matches(labels: dict, wanted: dict) -> bool:
     for k, v in wanted.items():
         if k == 'extension':
@@ -189,6 +198,8 @@ def find_inputs(data_dir: str, params: dict, subjects: list=None) -> list:
     out = []
     for f in sorted(set(files)):
         if not _matches(parse_bids(f), main['input_bids_labels']):
+            continue
+        if _is_output(f, main['input_bids_labels']):
             continue
         if any(x in f for x in main.get('exclusion_list', [])):
             continue
@@ -863,7 +874,7 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
         want = {k: v for k, v in inLabels.items() if k in ('subject', 'session', 'task', 'run', 'echo')}
         want.update(sp['input_bids_labels'])
         want.setdefault('extension', 'nii.gz')
-        sec = [f for f in sorted(glob(os.path.join(os.path.dirname(IN_FILE), '*.nii*'))) if f != IN_FILE and _matches(parse_bids(f), want)]
+        sec = [f for f in sorted(glob(os.path.join(os.path.dirname(IN_FILE), '*.nii*'))) if f != IN_FILE and _matches(parse_bids(f), want) and not _is_output(f, want)]
         if not sec:
             print(f"WARNING: no secondary image matching {want} next to {IN_FILE}, skipping it")
             continue
@@ -902,7 +913,7 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
             t1Ref = anat.get('brain') or mask_image(anat['t1w'], anat['mask'], os.path.join(work, 'T1w_brain.nii.gz'))
         else:
             t1Ref = anat['t1w']
-        xfmLabels = {k: v for k, v in mainOut.items() if k in ('subject', 'session', 'task', 'acquisition', 'run')}
+        xfmLabels = {k: v for k, v in mainOut.items() if k in ('subject', 'session', 'task', 'acquisition', 'direction', 'run')}
         xfmLabels.update({'from': f"{suffix}ref", 'to': 'T1w', 'mode': 'image', 'suffix': 'xfm'})
         fslMat = os.path.join(outDir, build_bids({**xfmLabels, 'extension': 'mat'}))
         itkTxt = os.path.join(outDir, build_bids({**xfmLabels, 'extension': 'txt'}))

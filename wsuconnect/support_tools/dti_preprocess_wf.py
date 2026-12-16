@@ -4,6 +4,7 @@
 # Copywrite Matthew Sherwood (matt.sherwood@wright.edu, matthew.sherwood.7.ctr@us.af.mil)
 # Created on 23 June 2023
 #
+# Modified on 16 December 2026 - dtifit uses eddy's rotated bvecs; writes AD and RD maps
 # Modified on 28 August 2025 - added nipype workflows
 import sys
 import argparse
@@ -460,13 +461,13 @@ def dti_preprocess(IN_FILE: str, DATA_DIR: str, DTI_PARAMS: str, overwrite: bool
         outDtifitFile = os.path.join(mainDtifitOutputDir,st.mybids.get_bids_filename(subject=st.subject.id,**dtifit_mainBidsLabels)) 
 
         #create dtifit object
+        #use eddy's rotated bvecs: eddy rotates each volume, so the gradient directions must follow
         n_dtifit = pe.Node(interface=DTIFitPatched(bvals=n_eddy.inputs.in_bval,
-                                                bvecs=n_eddy.inputs.in_bvec,
                                                 base_name=outDtifitFile),
                             name='dtifit')
         n_dtifit.label = 'fit diffusion tensor model'
         WF.connect([(n_fslbet,n_dtifit,[('mask_file','mask')])])
-        WF.connect([(n_eddy,n_dtifit,[('out_corrected','dwi')])])
+        WF.connect([(n_eddy,n_dtifit,[('out_corrected','dwi'),('out_rotated_bvecs','bvecs')])])
 
         
         # set workflow working directory
@@ -475,6 +476,10 @@ def dti_preprocess(IN_FILE: str, DATA_DIR: str, DTI_PARAMS: str, overwrite: bool
         WF.write_graph(graph2use='flat')
         WF.write_graph(dotfilename=os.path.join(WF.base_dir,'dti_preprocess_workflow-graph.dot'), graph2use='colored', format='png', simple_form=True)
         WF.run()
+
+        #extra DTI maps: axial (AD) and radial (RD) diffusivity
+        from wsuconnect.support_tools.dti_flirt import compute_dti_metrics
+        compute_dti_metrics(outDtifitFile + '_L1.nii.gz', overwrite=True, progress=progress)
 
 
     except Exception as e:
