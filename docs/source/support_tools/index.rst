@@ -52,6 +52,10 @@ described in the previous section.
      - Yes
      - Yes
      - DWI preprocessing workflow (eddy, DTIFIT)
+   * - :ref:`enigma_roi.py <enigma_roi_python>`
+     - Yes
+     - Yes
+     - ENIGMA-DTI skeleton projection and JHU region means of FA, MD, AD and RD
    * - :ref:`evaluate_source_file_transfer.py <evaluate_source_file_transfer_python>`
      - Yes
      - No
@@ -203,6 +207,25 @@ Python Implementation
 ---------------------
 
 .. automodule:: wsuconnect.support_tools.dti_preprocess_wf
+    :members:
+    :special-members:
+
+
+.. _enigma_roi_python:
+
+enigma_roi.py
+=============
+
+.. argparse::
+   :ref: wsuconnect.support_tools.enigma_roi.parser
+   :prog: enigma_roi
+   :nodefault:
+   :nodefaultconst:
+
+Python Implementation
+---------------------
+
+.. automodule:: wsuconnect.support_tools.enigma_roi
     :members:
     :special-members:
 
