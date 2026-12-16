@@ -5,6 +5,7 @@
 # Created on 27 July 2023
 #
 # Modified on 7 Feb 2024 - added condor job support
+# Modified on 16 Dec 2026 - several metrics per input type ("metrics" in the input JSON) and --organize
 
 import os
 # import pymysql
@@ -24,13 +25,14 @@ import re
 # sys.path.append(REALPATH)
 
 import wsuconnect.support_tools as st
+from wsuconnect.support_tools.organize_segstats import segstats_patterns, segstats_dat_globs, organize_options
 
 
 
 # GLOBAL INFO
 #versioning
-VERSION = '3.0.0'
-DATE = '15 July 2024'
+VERSION = '3.1.0'
+DATE = '16 December 2026'
 
 
 # ******************* PARSE COMMAND LINE ARGUMENTS ********************
@@ -46,6 +48,7 @@ parser.add_argument('--t1w', action="store_true", dest="T1w", help="Compute segs
 parser.add_argument('-s', '--submit', action="store_true", dest="SUBMIT", help="Submit jobs to HTCondor for parallel processing", default=False)
 parser.add_argument('-v', '--version', action="store_true", dest="version", help="Display the current version")
 parser.add_argument('--overwrite', action="store_true", dest="OVERWRITE", help="Force segstats computation", default=False)
+parser.add_argument('--organize', action="store_true", dest="ORGANIZE", help="After segstats, combine the .dat files into group tables in derivatives/group_<type> (e.g. group_dwi) (see connect_organize_segstats.py); with --submit this runs as a final HTCondor job", default=False)
 parser.add_argument('--progress', action="store_true", dest="progress", help="Show progress (default FALSE)", default=False)
 
 
@@ -60,7 +63,8 @@ def evaluate_args(options):
 
     segstatsInputFile = os.path.join(st.creds.dataDir,'code',options.PROJECT + '_compute_segstats_input.json')
     if not os.path.isfile(segstatsInputFile):
-        return
+        print(f"ERROR: {segstatsInputFile} not found")
+        sys.exit(1)
 
     with open(segstatsInputFile) as j:
         segstatsInput = json.load(j)
@@ -145,6 +149,9 @@ if __name__ == '__main__':
         st.subject.get_id(asegToProcess)
         d_segs.setdefault(st.subject.id, {}).setdefault(st.subject.sesNum, []).append(asegToProcess)
 
+    #expand each input type into one search pattern per metric
+    segstatsPatterns = {inputType: segstats_patterns(segstatsInput[inputType]) for inputType in ls_inputType}
+
     segstats_flag = False
     for subId in sorted(d_segs.keys()):
         d_subSegs = d_segs[subId]
@@ -153,10 +160,13 @@ if __name__ == '__main__':
         #loop over all provided imaging types
         for inputType in ls_inputType:
 
-            #find the input files for every session of this subject
-            searchPath = os.path.join(st.creds.dataDir,'derivatives','sub-' + subId,'ses-*',*segstatsInput[inputType]['regex'])
-            print(searchPath)
-            inTargFiles = sorted(f for f in glob(searchPath) if 'space-FS' not in os.path.basename(f))
+            #find the input files for every session of this subject (one search per metric, e.g. FA, MD, AD, RD)
+            inTargFiles = []
+            for metric, regex in segstatsPatterns[inputType]:
+                searchPath = os.path.join(st.creds.dataDir,'derivatives','sub-' + subId,'ses-*',*regex)
+                print(searchPath)
+                inTargFiles.extend(f for f in glob(searchPath) if 'space-FS' not in os.path.basename(f))
+            inTargFiles = sorted(set(inTargFiles))
             print(len(inTargFiles))
 
             for inTargFile in inTargFiles:
@@ -193,6 +203,46 @@ if __name__ == '__main__':
                         print('Added job for mri_segstats for ' + inTargFile)
                 else:
                     st.compute_segstats(inTargFile,asegToProcess,outDir,options.OVERWRITE)
+
+    #combine the .dat files into group tables
+    if options.ORGANIZE:
+        for inputType in ls_inputType:
+            entry = segstatsInput[inputType]
+            datGlobs = segstats_dat_globs(st.creds.dataDir,entry)
+            outDir = os.path.join(st.creds.dataDir,'derivatives','group_' + entry['type'])
+            kwargs = organize_options(entry)
+            if options.SUBMIT:
+                if not segstats_flag:
+                    continue
+                #runs after every segstats job has finished
+                job_organize = st.condor.create_python_condor_job('organize_segstats_' + inputType,
+                                                                  'organize_segstats.py',
+                                                                  st.creds.machineNames,
+                                                                  submit,
+                                                                  error,
+                                                                  output,
+                                                                  log,
+                                                                  dagman,
+                                                                  docker=True,
+                                                                  docker_image='wsuconnect/neuro:docker',
+                                                                  docker_mount_if=st.creds.dockerMountIf,
+                                                                  request_cpus=1,
+                                                                  request_memory='2g')
+                argStr = ' '.join(f'--dat-glob {g}' for g in datGlobs) + f' --out-dir {outDir} --prefix {inputType}'
+                if groupIdFile:
+                    argStr += f' --participants {groupIdFile}'
+                for stat in kwargs['stats']:
+                    argStr += f' --stat {stat}'
+                if kwargs['include']:
+                    argStr += f" --include {kwargs['include']}"
+                if kwargs['exclude']:
+                    argStr += f" --exclude {kwargs['exclude']}"
+                if kwargs['split_by']:
+                    argStr += f" --split-by {kwargs['split_by']}"
+                job_organize.add_arg(argStr, name='organize_' + inputType)
+                job_segstats.add_child(job_organize)
+            else:
+                st.organize_segstats(datGlobs,outDir,prefix=inputType,participants_tsv=groupIdFile,**kwargs)
 
     if segstats_flag:
         dagman.build_submit()
