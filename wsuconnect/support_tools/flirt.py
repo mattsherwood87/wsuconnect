@@ -209,6 +209,28 @@ def find_inputs(data_dir: str, params: dict, subjects: list=None) -> list:
     return out
 
 
+#cerebral white matter labels: FreeSurfer LUT (aparc+aseg / aseg) and the nipreps tissue dseg (1 GM, 2 WM, 3 CSF)
+_WM_LABELS = {'aparcaseg': [2, 41], 'aseg': [2, 41], 'tissue': [2]}
+
+
+def _pick_dseg(d: str, prefix: str, nospace: bool=True):
+    """
+    Choose the segmentation for the QC white matter outline: ``desc-aparcaseg_dseg`` first, then
+    ``desc-aseg_dseg``, then the nipreps tissue ``_dseg`` (no desc).
+
+    :return: (fullpath, white matter labels), or None
+    :rtype: tuple
+    """
+    def _ok(f):
+        return not (nospace and '_space-' in os.path.basename(f))
+    for desc in ('aparcaseg', 'aseg'):
+        f = [x for x in sorted(glob(os.path.join(d, f"{prefix}_desc-{desc}_dseg.nii.gz"))) if _ok(x)]
+        if f:
+            return f[0], _WM_LABELS[desc]
+    f = [x for x in sorted(glob(os.path.join(d, f"{prefix}_dseg.nii.gz"))) if _ok(x) and '_desc-' not in os.path.basename(x)]
+    return (f[0], _WM_LABELS['tissue']) if f else None
+
+
 def find_anat(data_dir: str, nipreps_dir: str, subject: str, session: str=None, spaces: list=None) -> dict:
     """
     Locate the fMRIPrep/sMRIPrep/ASLPrep anatomical outputs for one subject (and session).
@@ -255,7 +277,7 @@ def find_anat(data_dir: str, nipreps_dir: str, subject: str, session: str=None, 
         if not (t1w and mask):
             continue
         out = {'anat_dir': d, 't1w': t1w, 'mask': mask,
-               'dseg': _one(d, f"sub-{subject}*_dseg.nii.gz"), 'standard': {}}
+               'dseg': _pick_dseg(d, f"sub-{subject}*"), 'standard': {}}
         for sp in spaces or []:
             space = sp['space']
             xfm = _one(d, f"sub-{subject}*_from-T1w_to-{space}_mode-image_xfm.h5", nospace=False)
@@ -263,7 +285,7 @@ def find_anat(data_dir: str, nipreps_dir: str, subject: str, session: str=None, 
             resStr = f"_res-{res}" if res else ''
             ref = sp.get('reference') or _one(d, f"sub-{subject}*_space-{space}{resStr}_desc-preproc_T1w.nii.gz", nospace=False)
             stdMask = _one(d, f"sub-{subject}*_space-{space}{resStr}_desc-brain_mask.nii.gz", nospace=False)
-            stdDseg = _one(d, f"sub-{subject}*_space-{space}{resStr}_dseg.nii.gz", nospace=False)
+            stdDseg = _pick_dseg(d, f"sub-{subject}*_space-{space}{resStr}", nospace=False)
             out['standard'][space] = {'xfm': xfm, 'ref': ref, 'mask': stdMask, 'dseg': stdDseg, 'resolution': res}
         return out
     return None
@@ -370,14 +392,7 @@ def fsl_anat(data_dir: str, params: dict, subject: str, session: str=None, overw
     mask = os.path.join(anatDir, build_bids({**base, 'description': 'brain', 'suffix': 'mask', 'extension': 'nii.gz'}))
     if fa['bet']:
         if overwrite or not (os.path.isfile(brain) and os.path.isfile(mask)):
-            betOpts = fa['bet'] if isinstance(fa['bet'], dict) else {}
-            cmd = ['bet', t1, brain, '-m', '-f', betOpts.get('frac', 0.5)]
-            if betOpts.get('robust', True):
-                cmd.append('-R')
-            if betOpts.get('vertical_gradient'):
-                cmd += ['-g', betOpts['vertical_gradient']]
-            _run(cmd, progress)
-            os.replace(brain.replace('.nii.gz', '_mask.nii.gz'), mask)
+            run_bet(t1, brain, fa['bet'], mask_file=mask, progress=progress)
         head = t1
     else:
         #the input is already brain extracted: the mask is everything non-zero
@@ -435,7 +450,66 @@ def _templateflow_ref(space: str, resolution: str=None) -> str:
 def _run(cmd: list, progress: bool=False):
     if progress:
         print('\t' + ' '.join(str(c) for c in cmd))
-    subprocess.run([str(c) for c in cmd], check=True)
+    env = dict(os.environ)
+    env.setdefault('FSLOUTPUTTYPE', 'NIFTI_GZ')
+    subprocess.run([str(c) for c in cmd], check=True, env=env)
+
+
+def run_bet(in_file: str, out_file: str, opts: dict=None, mask_file: str=None, progress: bool=False) -> str:
+    """
+    Brain extraction with FSL's bet2 binary. FSL's ``bet`` wrapper script needs ``dc``, which is not in
+    every container, so its robust (-R) mode is done here: bet2 is re-run centred on the centre of gravity of
+    the previous result until the centre moves less than 1 voxel (at most 10 times).
+
+    :param in_file: fullpath to the image
+    :type in_file: str
+
+    :param out_file: fullpath to the brain-extracted output (.nii.gz)
+    :type out_file: str
+
+    :param opts: ``frac`` (default 0.5), ``robust`` (default True), ``vertical_gradient`` (default 0)
+    :type opts: dict, optional
+
+    :param mask_file: fullpath to write the binary brain mask to, defaults to None (no mask)
+    :type mask_file: str, optional
+
+    :return: out_file
+    :rtype: str
+    """
+    import shutil
+    import nibabel as nib
+    import numpy as np
+    opts = opts if isinstance(opts, dict) else {}
+    bet2 = shutil.which('bet2') or os.path.join(os.environ.get('FSLDIR', ''), 'bin', 'bet2')
+    root = out_file[:-len('.nii.gz')] if out_file.endswith('.nii.gz') else out_file
+    base = [bet2, in_file, root, '-f', opts.get('frac', 0.5)]
+    if opts.get('vertical_gradient'):
+        base += ['-g', opts['vertical_gradient']]
+    if mask_file:
+        base.append('-m')
+    _run(base, progress)
+
+    def _cog(f):
+        d = np.asanyarray(nib.load(f).dataobj, dtype=np.float64)
+        d[d < 0] = 0
+        if d.sum() == 0:
+            return None
+        ijk = np.indices(d.shape)
+        return np.array([(ijk[i] * d).sum() / d.sum() for i in range(3)])
+
+    if opts.get('robust', True):
+        cog = _cog(out_file)
+        for _ in range(10):
+            if cog is None:
+                break
+            _run(base + ['-c'] + [f"{c:.2f}" for c in cog], progress)
+            new = _cog(out_file)
+            if new is None or np.linalg.norm(new - cog) < 1:
+                break
+            cog = new
+    if mask_file:
+        os.replace(root + '_mask.nii.gz', mask_file)
+    return out_file
 
 
 def _save(img, out_file: str):
@@ -897,14 +971,8 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
         files['registration volume'] = refVol
         movingForFlirt = refVol
         if main.get('bet'):
-            betOpts = main['bet'] if isinstance(main['bet'], dict) else {}
             betOut = os.path.join(outDir, build_bids(out_labels(mainOut, {}, description='refbrain', extension='nii.gz')))
-            cmd = ['bet', refVol, betOut, '-f', betOpts.get('frac', 0.5)]
-            if betOpts.get('robust', True):
-                cmd.append('-R')
-            if betOpts.get('vertical_gradient'):
-                cmd += ['-g', betOpts['vertical_gradient']]
-            _run(cmd, progress)
+            run_bet(refVol, betOut, main['bet'], progress=progress)
             movingForFlirt = betOut
             files['registration volume, brain extracted'] = betOut
 
@@ -1018,7 +1086,7 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
         if regFS:
             metrics['FST1w'] = registration_metrics(regFS, fs['t1'], None)
         if anat['dseg']:
-            contour = _binary(anat['dseg'], os.path.join(work, 'wm.nii.gz'), labels=[2])
+            contour = _binary(anat['dseg'][0], os.path.join(work, 'wm.nii.gz'), labels=anat['dseg'][1])
             contourText = 'Red line: white matter boundary from the nipreps segmentation'
         else:
             contour = anat['mask']
@@ -1049,7 +1117,7 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
             metrics[space] = registration_metrics(reg, ref, stdMask)
             stdDseg = anat['standard'][space].get('dseg')
             if stdDseg:
-                stdContour = _binary(stdDseg, os.path.join(work, f'{space}_wm.nii.gz'), labels=[2])
+                stdContour = _binary(stdDseg[0], os.path.join(work, f'{space}_wm.nii.gz'), labels=stdDseg[1])
                 stdText = 'The red line is the white matter boundary from the nipreps segmentation in this space'
             else:
                 stdContour = stdMask or _binary(ref, os.path.join(work, f'{space}_mask.nii.gz'))
