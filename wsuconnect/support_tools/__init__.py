@@ -50,6 +50,7 @@ from .fmriprep_clean_workdir import fmriprep_clean_workdir
 from .get_scan_id import get_scan_id
 from . import mysql
 from .move_html import move_html
+from .organize_segstats import organize_segstats
 from .prepare_examcard_html import prepare_examcard_html
 from .remove_dirs import remove_dirs
 from .set_connect_perms import set_connect_perms
@@ -96,4 +97,4 @@ def import_dti_preprocess_wf():
 specBase = specBase()
 
 
-__all__ = ['apply_brainmask','bids','check_rawdata','compute_segstats','convert_dicoms','copy_dirs','condor','dti_flirt','evaluate_source_file_transfer','feat_full_firstlevel','flirt_pngappend','fmriprep_clean_workdir','fsreconall_stage1','fsreconall_stage2','get_scan_id','import_flirt','import_dti_preprocess','mysql','prepare_examcard_html','remove_dirs','RestToolbox','set_connect_perms','simnibs','creds','subject','specBase','xdf_extract_physio']
+__all__ = ['apply_brainmask','bids','check_rawdata','compute_segstats','convert_dicoms','copy_dirs','condor','dti_flirt','evaluate_source_file_transfer','feat_full_firstlevel','flirt_pngappend','fmriprep_clean_workdir','fsreconall_stage1','fsreconall_stage2','get_scan_id','import_flirt','import_dti_preprocess','mysql','organize_segstats','prepare_examcard_html','remove_dirs','RestToolbox','set_connect_perms','simnibs','creds','subject','specBase','xdf_extract_physio']
