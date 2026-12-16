@@ -4,199 +4,40 @@
 # Copywrite Matthew Sherwood (matt.sherwood@wright.edu, matthew.sherwood.7.ctr@us.af.mil)
 # Created on 21 Jan 2021
 #
+# Modified on 16 Dec 2026 - rewritten for fMRIPrep/sMRIPrep/ASLPrep anatomical outputs (support_tools/flirt.py v4),
+#                           --type replaces --asl/--T1/--apt, one condor .output/.error/.log per image, --qc-summary
 # Modified on 5 Aug 2024 - modified database query - input bids labels are now split and utilized as inidividual inclusion items
 # Modified on 23 May 2023 - updated to WSU implementation
 # Modified on 9 Nov 2021 - added logs support in struc_flirt and asl_2d_flirt
-# Modified on 21 Jan 2021 
+# Modified on 21 Jan 2021
 
 import os
 import argparse
-from pycondor import Job, Dagman
 import datetime
-import sys
-import json
-from typing import Tuple
-
-
-#local import
-
-# REALPATH = os.path.realpath(__file__)
-# sys.path.append(os.path.dirname(REALPATH))
+import re
+from pycondor import Dagman
 
 import wsuconnect.support_tools as st
+from wsuconnect.support_tools.flirt import flirt as run_flirt, load_control_file, find_inputs, qc_summary
 
 
 # GLOBAL INFO
 #versioning
-VERSION = '2.0.2'
-DATE = '5 Aug 2024'
-
-#WHAT ABOUT DOCKER?
-FSLDIR = os.environ["FSLDIR"]
-STD1MM = os.path.join(FSLDIR,'data','standard','MNI152_T1_1mm.nii.gz')
-STD1MM_BRAIN = os.path.join(FSLDIR,'data','standard','MNI152_T1_1mm_brain.nii.gz')
-STD2MM = os.path.join(FSLDIR,'data','standard','MNI152_T1_2mm.nii.gz')
-STD2MM_BRAIN = os.path.join(FSLDIR,'data','standard','MNI152_T1_2mm_brain.nii.gz')
+VERSION = '3.0.0'
+DATE = '16 December 2026'
 
 
 # ******************* PARSE COMMAND LINE ARGUMENTS ********************
 #input argument parser
-parser = argparse.ArgumentParser(description="Register ASL, APT or structural images to structural and standard space with FSL FLIRT, as defined in the project's <modality>_flirt_input.json.")
+parser = argparse.ArgumentParser(description="Register images (e.g., APTw, ASL) to the fMRIPrep/sMRIPrep/ASLPrep preprocessed T1w with FSL FLIRT, apply the registration to secondary images (e.g., MTRasym), carry everything to standard space with the nipreps T1w-to-standard transform, and write QC figures and HTML reports, as defined in the project's <image_type>_flirt_input.json.")
 parser.add_argument('-p','--project', required=True, action="store", dest="PROJECT", help="Perform FLIRT for the selected project (project identifier in credentials.json)", default=None)
-
-parser.add_argument('--asl', action="store_true", dest="ASL", help="Perform registration between ASL and structural (and standard if structural to standard exists", default=False)
-parser.add_argument('--T1', action="store_true", dest="STRUC", help="Perform registration between structural and standard (MNI T1 2mm)", default=False)
-parser.add_argument('--apt', action="store_true", dest="APT", help="Perform registration between APT and structural (and standard if structural to standard exists", default=False)
-
-parser.add_argument('--overwrite', action="store_true", dest="OVERWRITE", help="Force processing by skipping directory and database checking", default=False)
-parser.add_argument('-s', '--submit', action="store_true", dest="SUBMIT", help="Submit jobs to HTCondor for parallel processing", default=False)
-parser.add_argument('--docker', action="store_true", dest="DOCKER", help="Submit jobs to HTCondor and process in the wsuconnect/neuro Docker container (default FALSE)", default=False)
+parser.add_argument('-t','--type', required=True, nargs='+', action="store", dest="TYPES", help="image type(s) to register, e.g. apt or asl; each reads <project>_<type>_flirt_input.json from the project's code directory")
+parser.add_argument('--subjects', nargs='+', action="store", dest="SUBJECTS", help="only process these subjects (default: all subjects in participants.tsv that are not discarded)", default=None)
+parser.add_argument('--qc-summary', action="store_true", dest="QC_SUMMARY", help="do not register; collect the QC metrics of finished registrations into derivatives/flirt-<type>_qc.tsv and .html", default=False)
+parser.add_argument('--overwrite', action="store_true", dest="OVERWRITE", help="Redo registrations that already have a report", default=False)
+parser.add_argument('-s', '--submit', action="store_true", dest="SUBMIT", help="Submit jobs to HTCondor for parallel processing (in the wsuconnect/neuro Docker container)", default=False)
 parser.add_argument('-v', '--version', action="store_true", dest="version", help="Display the current version")
 parser.add_argument('--progress', action="store_true", dest="progress", help="Show progress (default FALSE)", default=False)
-
-
-
-def modality_process(modality: str,options: dict, flag: bool=False, job: Job=None, submit: str=None, error: str=None, output: str=None, log: str=None, dagman: Dagman=None) -> Tuple[bool, Job, Dagman]:
-    """_summary_
-
-    :param modality: _description_
-    :type modality: str
-    :param options: _description_
-    :type options: dict
-    :param flirt_flag: _description_, defaults to False
-    :type flirt_flag: bool, optional
-    :param job: _description_, defaults to None
-    :type job: Job, optional
-    :param submit: _description_, defaults to None
-    :type submit: str, optional
-    :param error: _description_, defaults to None
-    :type error: str, optional
-    :param output: _description_, defaults to None
-    :type output: str, optional
-    :param log: _description_, defaults to None
-    :type log: str, optional
-    :param dagman: _description_, defaults to None
-    :type dagman: Dagman, optional
-    :return: _description_
-    :rtype: Tuple[bool, Job, Dagman]
-    """    
-    
-
-    #load parameter JSON control file
-    try:
-        flirtInputFile = os.path.join(st.creds.dataDir,'code',options.PROJECT + '_' + modality + '_flirt_input.json')
-        if not os.path.isfile(os.path.join(st.creds.dataDir,'code',options.PROJECT + '_' + modality + '_flirt_input.json')):
-            return
-
-        with open(flirtInputFile) as j:
-            flirtInput = json.load(j)
-
-            #asl sql_query inputs
-            incExcDict = {}
-            if 'inclusion_list' in flirtInput:
-                incExcDict['inclusion'] = flirtInput.pop('inclusion_list')
-            if 'exclusion_list' in flirtInput:
-                incExcDict['exclusion'] = flirtInput.pop('exclusion_list')
-
-            #identifier for bet
-            betInputFile = None
-            if 'bet' in flirtInput:
-                if os.path.isfile(os.path.join(st.creds.dataDir,'code',options.PROJECT + '_' + modality + '_bet_input.json')):
-                    betInputFile = os.path.join(st.creds.dataDir,'code',options.PROJECT + '_' + modality + '_bet_input.json')
-
-    except FileNotFoundError as e:
-        print("Error Message: {0}".format(e))
-        sys.exit()
-
-    regexStr = st.mybids.get_bids_filename(**flirtInput['main_image_params']['input_bids_labels']).split('_')
-    incExcDict['inclusion'] += regexStr[2:]
-
-    if not incExcDict:
-        filesToProcess = st.mysql.sql_query(database=st.creds.database,searchtable=st.creds.searchTable,searchcol='fullpath',regex=regexStr[1],progress=False)
-    else:
-        filesToProcess = st.mysql.sql_query(database=st.creds.database,searchtable=st.creds.searchTable,searchcol='fullpath',regex=regexStr[1],**incExcDict,progress=False)
-
-    # loop throught files
-    filesToProcess.sort()
-    job_flag = True
-    for f in filesToProcess:
-
-        #run job on condor
-        if options.SUBMIT or options.DOCKER:
-
-            st.subject.get_id(os.path.dirname(f))
-            st.subject.check(st.creds.dataDir)
-
-            #create argument string
-            if not st.subject.discard:
-
-                #create condor job
-                if not job:
-                    if options.SUBMIT:
-                        job = st.condor.create_python_condor_job(modality + '_flirt',
-                                                                'run_docker.sh',
-                                                                st.creds.machineNames,
-                                                                submit,
-                                                                error,
-                                                                output,
-                                                                log,
-                                                                dagman,
-                                                                request_cpus=1,
-                                                                request_memory=5000)
-                    else:
-                        job = st.condor.create_python_condor_job(modality + '_flirt',
-                                                                'flirt.py',
-                                                                st.creds.machineNames,
-                                                                submit,
-                                                                error,
-                                                                output,
-                                                                log,
-                                                                dagman,
-                                                                docker=True,
-                                                                docker_image='wsuconnect/neuro',
-                                                                docker_mount_if=st.creds.dockerMountIf,
-                                                                request_cpus=1,
-                                                                request_memory='5g')
-                
-                
-                # create argument string for flirt.pys
-                # argStr = ' '.join(["run --rm",
-                #                     f"-m 5000M",
-                #                     "--user 0:0",
-                #                     f"--cpus=1",
-                #                     f"-v /resshare:/resshare:ro",
-                #                     f"-v {os.path.join(st.creds.dataDir,'code')}:{os.path.join(st.creds.dataDir,'code')}:rw",
-                #                     f"-v {os.path.join(st.creds.dataDir,'rawdata')}:{os.path.join(st.creds.dataDir,'rawdata')}:ro",
-                #                     f"-v {os.path.join(st.creds.dataDir,'derivatives')}:{os.path.join(st.creds.dataDir,'derivatives')}:rw",
-                #                     "wsuconnect/neuro",
-                #                     "/resshare/wsuconnect/support_tools/flirt.py "
-                #                 ])
-                argStr = (f + ' ' + 
-                        st.creds.dataDir + ' ' +
-                        flirtInputFile)
-                if options.OVERWRITE:
-                    argStr += ' --overwrite'
-                if options.progress:
-                    argStr += ' --progress'
-                if betInputFile:
-                    argStr += ' --bet-params ' + betInputFile
-                    
-
-                #add arguments to condor job
-                job.add_arg(argStr)# + ' > ' + os.path.join(creds.s3_dir,s3_outLog))
-                print('Added job for ' + modality + ' registration for ' + f)
-            else:
-                print(f'Did not add job for {f} - subject discarded')
-
-            flag = True
-            # count += 1
-            
-            if f in filesToProcess[-1]:
-                return flag, job, dagman
-
-        else:
-            st.flirt.flirt(f,st.creds.dataDir,flirtInputFile,overwrite=options.OVERWRITE,bet_params_file=betInputFile,progress=options.progress)
-
 
 
 # ******************* MAIN ********************
@@ -204,59 +45,79 @@ if __name__ == '__main__':
     """
     The entry point of this program.
     """
-    #read credentials from $SCRATCH_DIR/instance_ids.json
-
-    #get and evaluate options
     options = parser.parse_args()
+    if options.version:
+        print(f"connect_flirt.py version {VERSION} dated {DATE}")
     st.creds.read(options.PROJECT)
-    st.import_flirt()
-    flirt_flag_struc = False
-    flirt_flag_asl = False
-    flirt_flag_apt = False
-    job_flirt_struc = None
-    job_flirt_asl = None
-    job_flirt_apt = None
 
-    #do some prep for parallel processing 
-    if options.SUBMIT or options.DOCKER:
-        #get some precursors
-        now = datetime.datetime.today().strftime('%Y%m%d_%H%M')
-        base = os.path.join(st.creds.dataDir,'code','processing_logs','connect_flirt')
-        if not os.path.isdir(base):
-            os.makedirs(base)
+    dagman = None
+    nJobs = 0
+    for imageType in options.TYPES:
+        controlFile = os.path.join(st.creds.dataDir, 'code', f"{options.PROJECT}_{imageType}_flirt_input.json")
+        if not os.path.isfile(controlFile):
+            print(f"ERROR: control file not found, skipping {imageType}: {controlFile}")
+            continue
+        params = load_control_file(controlFile)
 
-        #output files
-        submit = os.path.join(base,'flirt_' + now + '.submit')
-        error = os.path.join(base,'flirt_' + now + '.error')
-        output = os.path.join(base,'flirt_' + now + '.output')
-        log = os.path.join(base,'flirt_' + now + '.log')
-        dagman = Dagman(name=options.PROJECT + '-flirt', submit=submit)
+        if options.QC_SUMMARY:
+            qc_summary(st.creds.dataDir, params['main_image_params']['output_bids_location'])
+            continue
 
+        filesToProcess = find_inputs(st.creds.dataDir, params, options.SUBJECTS)
+        if options.progress:
+            print(f"Found {len(filesToProcess)} {imageType} images")
 
-        #perform struc 2 standard registration
-        if options.STRUC:
-            flirt_flag_struc,job_flirt_struc,dagman = modality_process('struc',options,flag=flirt_flag_struc,job=job_flirt_struc,submit=submit,error=error,output=output,log=log,dagman=dagman)
-        if options.ASL:
-            flirt_flag_asl,job_flirt_asl,dagman = modality_process('asl',options,flag=flirt_flag_asl,job=job_flirt_asl,submit=submit,error=error,output=output,log=log,dagman=dagman)
-        if options.APT:
-            flirt_flag_apt,job_flirt_apt,dagman = modality_process('apt',options,flag=flirt_flag_apt,job=job_flirt_apt,submit=submit,error=error,output=output,log=log,dagman=dagman)
-    else:
+        job = None
+        for f in filesToProcess:
+            st.subject.get_id(f)
+            st.subject.check(st.creds.dataDir)
+            if st.subject.discard:
+                print(f"Did not add {f} - subject discarded")
+                continue
 
-        if options.STRUC:
-            modality_process('struc',options)
-        if options.ASL:
-            modality_process('asl',options)
-        if options.APT:
-            modality_process('apt',options)
+            if not options.SUBMIT:
+                try:
+                    run_flirt(f, st.creds.dataDir, controlFile, overwrite=options.OVERWRITE, progress=options.progress)
+                except Exception as e:
+                    print(f"ERROR: {imageType} registration failed for {f}: {e}")
+                continue
 
-    
+            if not dagman:
+                now = datetime.datetime.today().strftime('%Y%m%d_%H%M')
+                base = os.path.join(st.creds.dataDir, 'code', 'processing_logs', 'connect_flirt')
+                os.makedirs(base, exist_ok=True)
+                submit = os.path.join(base, f"flirt_{now}.submit")
+                error = os.path.join(base, f"flirt_{now}.error")
+                output = os.path.join(base, f"flirt_{now}.output")
+                log = os.path.join(base, f"flirt_{now}.log")
+                dagman = Dagman(name=f"{options.PROJECT}-flirt", submit=submit)
+            if not job:
+                job = st.condor.create_python_condor_job(f"{imageType}_flirt",
+                                                         'flirt.py',
+                                                         st.creds.machineNames,
+                                                         submit,
+                                                         error,
+                                                         output,
+                                                         log,
+                                                         dagman,
+                                                         docker=True,
+                                                         docker_image='wsuconnect/neuro:docker',
+                                                         docker_mount_if=st.creds.dockerMountIf,
+                                                         request_cpus=1,
+                                                         request_memory='8g')
 
+            argStr = f"--in-file {f} --data-dir {st.creds.dataDir} --control-file {controlFile}"
+            if options.OVERWRITE:
+                argStr += ' --overwrite'
+            if options.progress:
+                argStr += ' --progress'
+            #name each argument so condor writes a separate .output/.error/.log per image
+            jobName = re.sub(r'[^A-Za-z0-9_-]', '_', os.path.basename(f).split('.')[0])
+            job.add_arg(argStr, name=jobName)
+            nJobs += 1
+            if options.progress:
+                print(f"Added {imageType} registration job for {f}")
 
-    if ( options.SUBMIT or options.DOCKER ) and dagman:
-        if flirt_flag_struc and flirt_flag_asl:
-            job_flirt_struc.add_child(job_flirt_asl)
-        if flirt_flag_struc and flirt_flag_apt:
-            job_flirt_struc.add_child(job_flirt_apt)
-
-        if flirt_flag_struc or flirt_flag_asl or flirt_flag_apt:
-            dagman.build_submit()
+    if dagman and nJobs:
+        dagman.build_submit()
+        print(f"Submitted {nJobs} registration jobs. When they finish, run connect_flirt.py -p {options.PROJECT} -t {' '.join(options.TYPES)} --qc-summary")

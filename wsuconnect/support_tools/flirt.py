@@ -4,985 +4,897 @@
 # Copywrite: Matthew Sherwood (matt.sherwood@wright.edu, matthew.sherwood.7.ctr@us.af.mil)
 # Created on 26 Jan 2021
 #
+# Modified on 16 Dec 2026 - rewritten to use fMRIPrep/sMRIPrep/ASLPrep anatomical outputs:
+#                           FLIRT to the preprocessed T1w, then one resampling step
+#                           (nitransforms) to T1w and standard space, plus QC figures/report
 # Modified on 15 Nov 2024 - implementation of nipype workflow and nodes
 # Modified on 29 Sept 2023 - add support for antspynet brain segmentation
-# Modified on 28 July 2023 - add some corrections for multiple image types with difference acq parameters in same session
 # Modified on 26 April 2023 - update to WSU
-# Modified on 27 Sept 2021 - update to align with direct s3 mount
 # Modified on 26 Jan 2021
-VERSION = '3.1.0'
-DATE = '15 Nov 2024'
+VERSION = '4.0.0'
+DATE = '16 December 2026'
 
-import sys
-import os
 import argparse
-from pathlib import Path
+import json
+import os
+import subprocess
+import sys
+from glob import glob
 
 
-#append path if necessary
-# REALPATH = Path(*Path(os.path.realpath(__file__)).parts[:-3]).resolve()
-# if not str(REALPATH) in sys.path:
-#     sys.path.append(REALPATH)
-# os.environ['MPLCONFIGDIR'] = os.path.join(REALPATH,'.config','matplotlib')
-
-# os.environ["ANTSPYNET_CACHE_DIRECTORY"] = REALPATH / 'data' / 'antsxnet_cache'
-
-import wsuconnect.support_tools as st
-
-FSLDIR = None
-if "FSLDIR" in os.environ:
-    FSLDIR = os.environ["FSLDIR"]
-    print(f"FSLDIR = {FSLDIR}")
-    if os.path.isfile(os.path.join(FSLDIR,"etc","fslconf","fsl.sh")):
-        os.system('. $FSLDIR/etc/fslconf/fsl.sh')
+parser = argparse.ArgumentParser(description="Register an image to the fMRIPrep/sMRIPrep/ASLPrep preprocessed T1w with FSL FLIRT, apply the registration to the main image and any secondary images, carry them to standard space with the nipreps T1w-to-standard transform, and write QC figures and an HTML report.")
+parser.add_argument('-i','--in-file', required=True, action='store', dest='IN_FILE', help="fullpath to the main (moving) NIfTI image")
+parser.add_argument('-d','--data-dir', required=True, action='store', dest='DATA_DIR', help="fullpath to the project's data directory (project's 'dataDir' credential)")
+parser.add_argument('-c','--control-file', required=True, action='store', dest='CONTROL_FILE', help="fullpath to the project's <image_type>_flirt_input.json control file")
+parser.add_argument('--overwrite', action='store_true', dest='OVERWRITE', default=False, help="overwrite existing outputs")
+parser.add_argument('--progress', action='store_true', dest='progress', default=False, help="verbose mode")
 
 
+# ******************* BIDS FILENAMES ********************
+#entities in the order required by the BIDS specification (from/to/mode are the nipreps transform entities)
+_ENTITIES = [('subject','sub'), ('session','ses'), ('task','task'), ('acquisition','acq'), ('ceagent','ce'),
+             ('reconstruction','rec'), ('direction','dir'), ('run','run'), ('echo','echo'), ('part','part'),
+             ('process','proc'), ('space','space'), ('cohort','cohort'), ('resolution','res'), ('density','den'),
+             ('from','from'), ('to','to'), ('mode','mode'), ('description','desc')]
+_KEY2NAME = {k: n for n, k in _ENTITIES}
 
-parser = argparse.ArgumentParser('flirt.py: perform FLIRT registration between input and reference/standard brain images')
-parser.add_argument('IN_FILE', help=' fullpath to a NIfTI file')
-parser.add_argument('DATA_DIR', help="fullpath to the project's data directory (project's 'dataDir' credential)")
-parser.add_argument('FLIRT_PARAMS', help="fullpath to project's FLIRT parameter control file")
-parser.add_argument('--bet-params',action='store',dest='BET_PARAMS', help="fullpath to project's BET parameter control file",default=None)
-parser.add_argument('--overwrite',action='store_true',dest='OVERWRITE',default=False, help='overwrite existing files')
-parser.add_argument('--progress',action='store_true',dest='progress',default=False, help='verbose mode')
+#FLIRT parameter names (nipype names are accepted so older control files still work)
+_FLIRT_ARGS = {'cost': '-cost', 'cost_func': '-searchcost', 'searchcost': '-searchcost', 'dof': '-dof',
+               'bins': '-bins', 'interp': '-interp', 'searchr_x': '-searchrx', 'searchr_y': '-searchry',
+               'searchr_z': '-searchrz', 'searchrx': '-searchrx', 'searchry': '-searchry', 'searchrz': '-searchrz',
+               'coarse_search': '-coarsesearch', 'fine_search': '-finesearch', 'no_search': '-nosearch'}
+
+#interpolation name -> spline order for nitransforms
+_ORDER = {'nearest': 0, 'nearestneighbour': 0, 'linear': 1, 'trilinear': 1, 'cubic': 3, 'spline': 3}
+
+_DEFAULTS = {
+    'nipreps_dir': 'derivatives',
+    'interpolation': 'cubic',
+    'reference_params': {'use_brain': True},
+    'standard_params': [{'space': 'MNI152NLin2009cAsym', 'resolution': '2'}],
+    'flirt_params': {'cost': 'corratio', 'dof': 6, 'searchr_x': [-30, 30], 'searchr_y': [-30, 30], 'searchr_z': [-30, 30]},
+    'qc': {'slices': 7},
+}
 
 
-def get_total_vols(main_file: str, volume: str|int, FSLDIR: str) -> int:
+def parse_bids(filename: str) -> dict:
     """
-    compute the number of volumes in a NIfTI image
+    Split a BIDS filename into its entities, suffix and extension.
 
-    :param main_file: fullpath to a NIfTI image
-    :type main_file: str
+    :param filename: BIDS filename or fullpath
+    :type filename: str
 
-    :param FSLDIR: path to the location of the FSL installation
-    :type FSLDIR: str
-
-    :return: number of volumes in image main_file
-    :rtype: int
+    :return: labels keyed by the long entity name (e.g. ``acquisition``), plus ``suffix`` and ``extension``
+    :rtype: dict
     """
-    import os
-    import subprocess
-    proc = subprocess.check_output(os.path.join(FSLDIR,'bin','fslval') + ' ' + main_file + ' dim4',shell=True,encoding='utf-8')
-    totalVols = int(proc.split(' ')[0])
+    base = os.path.basename(filename)
+    stem, _, ext = base.partition('.')
+    parts = stem.split('_')
+    labels = {}
+    if len(parts) > 1 and '-' not in parts[-1]:
+        labels['suffix'] = parts.pop()
+    for p in parts:
+        if '-' in p:
+            k, v = p.split('-', 1)
+            labels[_KEY2NAME.get(k, k)] = v
+    if ext:
+        labels['extension'] = ext
+    return labels
 
-    if volume == 'center':
-        vols = int(totalVols/2)
-    else:
-        vols = volume
-        if not vols < totalVols:
-            print('WARNING: user selected volume #' + str(vols) + ' but the image only contains ' + str(totalVols))
-            print('/tDefaulting to volume 1')
-            vols = 1
-    return vols
 
-def do_antspynet_bet(main_file: str, main_file_brain: str, main_file_brainmask: str, bet_params: dict,bet_full_params: dict, REALPATH: str):
+def build_bids(labels: dict) -> str:
     """
-    Performs antspynet brain extraction according to the specifications in the bet_params file.
+    Build a BIDS filename from entity labels, in the order the BIDS specification requires.
 
-    :param main_file: fullpath to a NIfTI image
-    :type main_file: str
+    :param labels: labels keyed by long entity name, plus ``suffix`` and ``extension``; ``None`` values are left out
+    :type labels: dict
 
-    :param main_file_brain: fullpath to the desired output NIfTI brain image
-    :type main_file_brain: str
-
-    :param main_file_brainmask: fullpath to the desired output NIfTI brainmask
-    :type main_file_brainmask: str
-
-    :param bet_params: bet_params keys from the BET parameter JSON control file
-    :type bet_params: dict
-
-    :param bet_full_params: full set of parameters loaded from the BET parameter JSON control file
-    :type bet_full_params: dict
-
-    :param REALPATH: fullpath to the wsuconnect python module
-    :type REALPATH: str
-
-    :return: a Tuple containing the fullpath to the brain extracted NIfTI image and the brain mask NIfTI image
-    :rtype: tuple (brain_file, brainmask_file)
-        WHERE
-        str brain_file is the fullpath to the brain extracted NIfTI
-        str brainmask_file is the fullpath to the brainmask NIfTI
+    :return: BIDS filename
+    :rtype: str
     """
+    known = {n for n, _ in _ENTITIES}
+    parts = [f"{k}-{labels[n]}" for n, k in _ENTITIES if labels.get(n) not in (None, '')]
+    #keep any entity this module does not know about, before desc
+    extra = [f"{n}-{v}" for n, v in labels.items() if n not in known and n not in ('suffix', 'extension') and v not in (None, '')]
+    if extra:
+        idx = len(parts) - 1 if labels.get('description') else len(parts)
+        parts[idx:idx] = extra
+    name = '_'.join(parts)
+    if labels.get('suffix'):
+        name += '_' + labels['suffix']
+    if labels.get('extension'):
+        name += '.' + labels['extension'].lstrip('.')
+    return name
 
-    import ants
-    import os
-    from pathlib import Path
-    #append path if necessary
-    REALPATH = Path(*Path(os.path.realpath(__file__)).parts[:-3]).resolve()
 
-    os.environ["ANTSPYNET_CACHE_DIRECTORY"] = REALPATH / 'data' / 'antsxnet_cache'
-    import antspynet
+def _matches(labels: dict, wanted: dict) -> bool:
+    for k, v in wanted.items():
+        if k == 'extension':
+            if labels.get('extension', '').lstrip('.') != str(v).lstrip('.'):
+                return False
+        elif str(labels.get(k)) != str(v):
+            return False
+    return True
 
-    inImg = ants.image_read(main_file)
-    brainSeg = antspynet.brain_extraction(inImg, modality=bet_params['modality'], verbose=True)
-    brainSeg.to_file(os.path.join(os.path.dirname(main_file_brain),'antspynet_brainseg.nii.gz'))
 
-    #create brainmask and brain image
-    os.system('fslmaths ' + os.path.join(os.path.dirname(main_file_brain),'antspynet_brainseg.nii.gz') + ' -thr 0.9 -bin ' + main_file_brainmask)
+# ******************* CONTROL FILE ********************
+def load_control_file(control_file: str) -> dict:
+    """
+    Read a FLIRT JSON control file and fill in defaults.
 
-    os.system('fslmaths ' + main_file + ' -mas ' + main_file_brainmask + ' ' + main_file_brain)
+    :param control_file: fullpath to <project>_<image_type>_flirt_input.json
+    :type control_file: str
 
-    #create tile mosaic overlay
-    os.system('ConvertScalarImageToRGB 3 ' + main_file_brain + ' ' + main_file_brain.replace('brain','brain-red') + ' none red')
-    print('\tCreated ' + main_file_brain.replace('brain','brain-red') + ' for tile mosaic creation')
+    :return: control parameters
+    :rtype: dict
+    """
+    with open(control_file) as j:
+        params = json.load(j)
+    if 'main_image_params' not in params:
+        raise ValueError(f"{control_file} has no main_image_params")
+    for k, v in _DEFAULTS.items():
+        params.setdefault(k, v)
+    if isinstance(params['standard_params'], dict):
+        params['standard_params'] = [params['standard_params']]
+    if isinstance(params.get('secondary_image_params'), dict):
+        params['secondary_image_params'] = [params['secondary_image_params']]
+    params.setdefault('secondary_image_params', [])
+    main = params['main_image_params']
+    main.setdefault('input_bids_location', 'rawdata')
+    main.setdefault('output_bids_location', main['input_bids_labels'].get('suffix', 'flirt'))
+    main.setdefault('output_bids_labels', {})
+    main['input_bids_labels'].setdefault('extension', 'nii.gz')
+    return params
 
-    mosaicCmd = 'CreateTiledMosaic -i ' + main_file + ' -r ' + main_file_brain.replace('brain','brain-red') + ' -o ' + main_file_brain.replace('.nii.gz','-brain-mosaic.png')#.replace('sub-' + subName + '_ses-' + sesNum + '_','')
-    for k in bet_full_params['mosaic_params'].keys():
-        if len(k) == 1:
-            mosaicCmd = mosaicCmd + ' -' + k + ' ' + bet_full_params['mosaic_params'][k]
+
+def find_inputs(data_dir: str, params: dict, subjects: list=None) -> list:
+    """
+    Find every main (moving) image that matches the control file's main_image_params.
+
+    :param data_dir: fullpath to the project's data directory
+    :type data_dir: str
+
+    :param params: control parameters from :func:`load_control_file`
+    :type params: dict
+
+    :param subjects: only search these subjects (with or without the sub- prefix), defaults to None (all)
+    :type subjects: list, optional
+
+    :return: sorted fullpaths of the main images
+    :rtype: list
+    """
+    main = params['main_image_params']
+    root = os.path.join(data_dir, main['input_bids_location'])
+    subs = ['sub-' + s.removeprefix('sub-') for s in subjects] if subjects else ['sub-*']
+    suffix = main['input_bids_labels'].get('suffix', '*')
+    files = []
+    for s in subs:
+        files += glob(os.path.join(root, s, '**', f"*_{suffix}.nii*"), recursive=True)
+    out = []
+    for f in sorted(set(files)):
+        if not _matches(parse_bids(f), main['input_bids_labels']):
+            continue
+        if any(x in f for x in main.get('exclusion_list', [])):
+            continue
+        if not all(x in f for x in main.get('inclusion_list', [])):
+            continue
+        out.append(f)
+    return out
+
+
+def find_anat(data_dir: str, nipreps_dir: str, subject: str, session: str=None, spaces: list=None) -> dict:
+    """
+    Locate the fMRIPrep/sMRIPrep/ASLPrep anatomical outputs for one subject (and session).
+
+    Searches ``sub-<label>/ses-<label>/anat`` first, then ``sub-<label>/anat`` (subject-level or longitudinal
+    anatomy), then a single ``sub-<label>/ses-*/anat`` folder.
+
+    :param data_dir: fullpath to the project's data directory
+    :type data_dir: str
+
+    :param nipreps_dir: nipreps output directory, relative to data_dir (e.g. ``derivatives``)
+    :type nipreps_dir: str
+
+    :param subject: subject label, without sub-
+    :type subject: str
+
+    :param session: session label, without ses-, defaults to None
+    :type session: str, optional
+
+    :param spaces: standard spaces (dicts with ``space`` and optional ``resolution``) to find transforms for
+    :type spaces: list, optional
+
+    :return: ``t1w``, ``mask``, ``dseg`` (or None), ``anat_dir`` and ``standard`` (space -> dict with ``xfm`` and ``ref``)
+    :rtype: dict
+    """
+    root = os.path.join(data_dir, nipreps_dir, f"sub-{subject}")
+    dirs = []
+    if session:
+        dirs.append(os.path.join(root, f"ses-{session}", 'anat'))
+    dirs.append(os.path.join(root, 'anat'))
+    sesDirs = sorted(glob(os.path.join(root, 'ses-*', 'anat')))
+    if len(sesDirs) == 1:
+        dirs.append(sesDirs[0])
+
+    def _one(d, pattern, nospace=True):
+        f = [x for x in sorted(glob(os.path.join(d, pattern))) if not (nospace and '_space-' in os.path.basename(x))]
+        if len(f) > 1:
+            print(f"WARNING: {len(f)} files match {pattern} in {d}, using {f[0]}")
+        return f[0] if f else None
+
+    for d in dirs:
+        t1w = _one(d, f"sub-{subject}*_desc-preproc_T1w.nii.gz")
+        mask = _one(d, f"sub-{subject}*_desc-brain_mask.nii.gz")
+        if not (t1w and mask):
+            continue
+        out = {'anat_dir': d, 't1w': t1w, 'mask': mask,
+               'dseg': _one(d, f"sub-{subject}*_dseg.nii.gz"), 'standard': {}}
+        for sp in spaces or []:
+            space = sp['space']
+            xfm = _one(d, f"sub-{subject}*_from-T1w_to-{space}_mode-image_xfm.h5", nospace=False)
+            res = sp.get('resolution')
+            resStr = f"_res-{res}" if res else ''
+            ref = sp.get('reference') or _one(d, f"sub-{subject}*_space-{space}{resStr}_desc-preproc_T1w.nii.gz", nospace=False)
+            stdMask = _one(d, f"sub-{subject}*_space-{space}{resStr}_desc-brain_mask.nii.gz", nospace=False)
+            stdDseg = _one(d, f"sub-{subject}*_space-{space}{resStr}_dseg.nii.gz", nospace=False)
+            out['standard'][space] = {'xfm': xfm, 'ref': ref, 'mask': stdMask, 'dseg': stdDseg, 'resolution': res}
+        return out
+    return None
+
+
+def _templateflow_ref(space: str, resolution: str=None) -> str:
+    """Fallback standard-space grid from TemplateFlow when the nipreps space-<space> T1w is missing."""
+    try:
+        from templateflow import api as tflow
+        kw = {'suffix': 'T1w', 'desc': None, 'extension': '.nii.gz'}
+        if resolution:
+            kw['resolution'] = int(resolution)
+        f = tflow.get(space, **kw)
+        f = f[0] if isinstance(f, list) else f
+        return str(f) if f else None
+    except Exception as e:
+        print(f"WARNING: could not get {space} from TemplateFlow: {e}")
+        return None
+
+
+# ******************* IMAGE HELPERS ********************
+def _run(cmd: list, progress: bool=False):
+    if progress:
+        print('\t' + ' '.join(str(c) for c in cmd))
+    subprocess.run([str(c) for c in cmd], check=True)
+
+
+def _save(img, out_file: str):
+    """Write a NIfTI through a temporary name so a partial file is never left behind."""
+    import nibabel as nib
+    tmp = out_file.replace('.nii', f'_tmp{os.getpid()}.nii')
+    nib.save(img, tmp)
+    os.replace(tmp, out_file)
+
+
+def _write_json(out_file: str, d: dict):
+    with open(out_file, 'w') as fp:
+        json.dump(d, fp, indent=4)
+
+
+def _source(f: str, data_dir: str) -> str:
+    rel = os.path.relpath(f, data_dir)
+    top, _, rest = rel.partition(os.sep)
+    return f"bids:{'raw' if top == 'rawdata' else top}:{rest}"
+
+
+def extract_reference_volume(in_file: str, volume, out_file: str) -> str:
+    """
+    Make the 3D image used for registration from a 3D or 4D image.
+
+    :param in_file: fullpath to the main image
+    :type in_file: str
+
+    :param volume: 0-based volume index, ``'center'``, ``'mean'`` or None (first volume)
+    :type volume: int | str | None
+
+    :param out_file: fullpath to the 3D output image
+    :type out_file: str
+
+    :return: out_file
+    :rtype: str
+    """
+    import nibabel as nib
+    import numpy as np
+    img = nib.load(in_file)
+    data = np.asanyarray(img.dataobj, dtype=np.float32)
+    if data.ndim == 4:
+        n = data.shape[3]
+        if volume == 'mean':
+            data = data.mean(axis=3)
         else:
-            mosaicCmd = mosaicCmd + ' --' + k + ' ' + bet_full_params['mosaic_params'][k]
-    os.system(mosaicCmd)
+            idx = n // 2 if volume == 'center' else int(volume or 0)
+            if idx >= n:
+                print(f"WARNING: volume {idx} requested but {in_file} has {n} volumes, using volume 0")
+                idx = 0
+            data = data[..., idx]
+    hdr = img.header.copy()
+    hdr.set_data_dtype(np.float32)
+    out = nib.Nifti1Image(data, img.affine, hdr)
+    out.header.set_xyzt_units('mm', 'sec')
+    _save(out, out_file)
+    return out_file
 
 
-    print("\tDone creating Tile Mosaic")
+def mask_image(in_file: str, mask_file: str, out_file: str) -> str:
+    """Multiply an image by a binary mask on the same grid."""
+    import nibabel as nib
+    import numpy as np
+    img = nib.load(in_file)
+    m = np.asanyarray(nib.load(mask_file).dataobj) > 0
+    data = np.asanyarray(img.dataobj, dtype=np.float32) * m
+    hdr = img.header.copy()
+    hdr.set_data_dtype(np.float32)
+    _save(nib.Nifti1Image(data, img.affine, hdr), out_file)
+    return out_file
 
-    return main_file_brain, main_file_brainmask
 
-
-# ******************* s3 bucket check ********************
-def flirt(IN_FILE: str, DATA_DIR: str, FLIRT_PARAMS: str, bet_params_file: str=None, overwrite: bool=False, progress: bool=False):
+def run_flirt(in_file: str, ref_file: str, out_mat: str, flirt_params: dict, out_file: str=None, progress: bool=False) -> str:
     """
-    This function performs FLIRT registration between IN_FILE and structural/standard brain images. Brain extraction will be performed on IN_FILE prior to registration if bet_params is specified.
+    Run FSL FLIRT to estimate the in_file -> ref_file registration.
 
-    :param IN_FILE: fullpath to a NIfTI file
+    :param in_file: fullpath to the moving 3D image
+    :type in_file: str
+
+    :param ref_file: fullpath to the reference image (preprocessed T1w, optionally brain-masked)
+    :type ref_file: str
+
+    :param out_mat: fullpath to the output FLIRT .mat file
+    :type out_mat: str
+
+    :param flirt_params: FLIRT options (``cost``, ``searchcost``/``cost_func``, ``dof``, ``bins``, ``searchr_x`` ...)
+    :type flirt_params: dict
+
+    :param out_file: fullpath to the resampled output from FLIRT itself, defaults to None (none written)
+    :type out_file: str, optional
+
+    :return: out_mat
+    :rtype: str
+    """
+    cmd = ['flirt', '-in', in_file, '-ref', ref_file, '-omat', out_mat]
+    if out_file:
+        cmd += ['-out', out_file]
+    for k, v in flirt_params.items():
+        if k not in _FLIRT_ARGS:
+            print(f"WARNING: FLIRT parameter {k} not supported, ignored")
+            continue
+        if isinstance(v, bool):
+            if v:
+                cmd.append(_FLIRT_ARGS[k])
+        elif isinstance(v, (list, tuple)):
+            cmd += [_FLIRT_ARGS[k]] + list(v)
+        else:
+            cmd += [_FLIRT_ARGS[k], v]
+    _run(cmd, progress)
+    return out_mat
+
+
+def fsl_to_itk(fsl_mat: str, moving: str, reference: str, out_file: str):
+    """
+    Convert a FLIRT matrix to an ITK/ANTs affine (.txt) and return it as a nitransforms Affine.
+
+    :param fsl_mat: fullpath to the FLIRT .mat file
+    :param moving: fullpath to the FLIRT -in image
+    :param reference: fullpath to the FLIRT -ref image
+    :param out_file: fullpath to the ITK .txt output
+    """
+    import nitransforms as nt
+    xfm = nt.linear.load(fsl_mat, fmt='fsl', reference=reference, moving=moving)
+    xfm.reference = reference
+    xfm.to_filename(out_file, fmt='itk')
+    return xfm
+
+
+def resample(in_file: str, transforms: list, reference: str, out_file: str, order: int=3) -> str:
+    """
+    Resample in_file onto the reference grid through a chain of transforms, in one interpolation step.
+
+    :param in_file: fullpath to a 3D or 4D image
+    :type in_file: str
+
+    :param transforms: nitransforms transforms, ordered from the reference space to the moving space
+        (e.g. ``[T1w->MNI .h5, image->T1w affine]`` for standard space)
+    :type transforms: list
+
+    :param reference: fullpath to the output grid
+    :type reference: str
+
+    :param out_file: fullpath to the output image
+    :type out_file: str
+
+    :param order: spline order (0 nearest, 1 linear, 3 cubic), defaults to 3
+    :type order: int, optional
+
+    :return: out_file
+    :rtype: str
+    """
+    import nibabel as nib
+    import numpy as np
+    import nitransforms as nt
+    from scipy import ndimage as ndi
+    chain = nt.manip.TransformChain(transforms) if len(transforms) > 1 else transforms[0]
+    ref = nib.load(reference)
+    img = nib.load(in_file)
+    shape = ref.shape[:3]
+
+    #map every reference voxel to the moving image once, then sample each volume
+    ijk = np.indices(shape, dtype=np.float32).reshape(3, -1).T
+    xyz = nib.affines.apply_affine(ref.affine, ijk)
+    del ijk
+    moved = np.asarray(chain.map(xyz), dtype=np.float64)
+    vox = nib.affines.apply_affine(np.linalg.inv(img.affine), moved).T
+    del xyz, moved
+
+    data = np.asanyarray(img.dataobj, dtype=np.float32)
+    vols = data[..., None] if data.ndim == 3 else data.reshape(data.shape[:3] + (-1,))
+    out = np.zeros(shape + (vols.shape[3],), dtype=np.float32)
+    for t in range(vols.shape[3]):
+        out[..., t] = ndi.map_coordinates(vols[..., t], vox, order=order, mode='constant', cval=0.0,
+                                          prefilter=order > 1).reshape(shape)
+    if data.ndim == 3:
+        out = out[..., 0]
+    hdr = ref.header.copy()
+    hdr.set_data_dtype(np.float32)
+    out = nib.Nifti1Image(out, ref.affine, hdr)
+    out.header.set_xyzt_units('mm', 'sec')
+    if data.ndim == 4:
+        out.header['pixdim'][4] = img.header['pixdim'][4]
+    _save(out, out_file)
+    return out_file
+
+
+# ******************* QC ********************
+def _robust_range(data, mask=None):
+    import numpy as np
+    v = data[mask] if mask is not None else data[data != 0]
+    v = v[np.isfinite(v)]
+    if v.size == 0:
+        return 0, 1
+    return float(np.percentile(v, 2)), float(np.percentile(v, 98))
+
+
+def registration_metrics(moving_file: str, ref_file: str, mask_file: str=None) -> dict:
+    """
+    Similarity between a registered image and its reference, inside the reference brain mask.
+
+    :return: ``correlation`` (Pearson r), ``nmi`` (normalized mutual information, 1 = independent, 2 = identical)
+        and ``coverage`` (fraction of the brain mask inside the moving image's field of view)
+    :rtype: dict
+    """
+    import nibabel as nib
+    import numpy as np
+    mov = np.asanyarray(nib.load(moving_file).dataobj, dtype=np.float32)
+    if mov.ndim == 4:
+        mov = mov[..., 0]
+    ref = np.asanyarray(nib.load(ref_file).dataobj, dtype=np.float32)
+    brain = np.asanyarray(nib.load(mask_file).dataobj) > 0 if mask_file else ref > np.percentile(ref, 50)
+    fov = np.isfinite(mov) & (mov != 0)
+    m = brain & fov
+    out = {'coverage': round(float(m.sum() / max(brain.sum(), 1)), 4), 'correlation': None, 'nmi': None}
+    if m.sum() < 100:
+        return out
+    a, b = mov[m], ref[m]
+    out['correlation'] = round(float(np.corrcoef(a, b)[0, 1]), 4)
+    h, _, _ = np.histogram2d(a, b, bins=64)
+    p = h / h.sum()
+    px, py = p.sum(axis=1), p.sum(axis=0)
+    ent = lambda q: -np.sum(q[q > 0] * np.log(q[q > 0]))
+    out['nmi'] = round(float((ent(px) + ent(py)) / ent(p)), 4)
+    return out
+
+
+def qc_figure(rows: list, contour_file: str, out_file: str, title: str, n_slices: int=7, cut_extent: str=None):
+    """
+    Save a PNG with one row per (image, display mode) and the same contour drawn on every row,
+    so the alignment of the contour can be compared between the reference and the registered image.
+
+    :param rows: list of (label, image file, cmap) tuples, or (label, image file, cmap, underlay file) to draw
+        the image as a colored overlay on a grayscale underlay
+    :param contour_file: fullpath to a binary image whose outline is drawn in red (e.g. the T1w white matter)
+    :param out_file: fullpath to the PNG
+    :param title: figure title
+    :param n_slices: slices per row
+    :param cut_extent: image whose non-zero extent limits the axial slices (e.g. a thin APT slab), defaults to None
+    """
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    import nibabel as nib
+    import numpy as np
+    from nilearn import plotting, image as nimg
+
+    def _cuts(f, axis):
+        img = nib.load(f)
+        d = np.asanyarray(img.dataobj)
+        if d.ndim == 4:
+            d = d[..., 0]
+        ijk = np.argwhere(np.isfinite(d) & (d != 0))
+        if ijk.size == 0:
+            return None
+        xyz = nib.affines.apply_affine(img.affine, ijk)
+        lo, hi = np.percentile(xyz[:, axis], [5, 95])
+        return list(np.linspace(lo, hi, n_slices))
+
+    modes = ['x', 'y', 'z']
+    cuts = {}
+    for i, mode in enumerate(modes):
+        #x/y slices span the brain (contour); z slices span the registered image (APT and ASL are often slabs)
+        src = (cut_extent or rows[-1][1]) if mode == 'z' else (contour_file or rows[0][1])
+        cuts[mode] = _cuts(src, i) or n_slices
+
+    fig, axes = plt.subplots(len(rows) * 3, 1, figsize=(2.0 * n_slices, 2.3 * 3 * len(rows)), facecolor='k')
+    axes = np.atleast_1d(axes)
+    a = 0
+    for mode in modes:
+        for row in rows:
+            label, f, cmap = row[:3]
+            underlay = row[3] if len(row) > 3 else None
+            img = nimg.index_img(f, 0) if nib.load(f).ndim == 4 else nib.load(f)
+            data = np.asanyarray(img.dataobj, dtype=np.float32)
+            vmin, vmax = _robust_range(data)
+            kw = dict(display_mode=mode, cut_coords=cuts[mode], axes=axes[a], black_bg=True, annotate=False,
+                      draw_cross=False, title=f"{label} ({mode})")
+            if underlay:
+                #secondary maps: T1w underneath, map on top, transparent outside the map's field of view
+                disp = plotting.plot_anat(underlay, dim=-0.5, colorbar=False, **kw)
+                disp.add_overlay(img, cmap=cmap, vmin=vmin, vmax=vmax, threshold=1e-6, colorbar=False)
+            else:
+                disp = plotting.plot_img(img, cmap=cmap, vmin=vmin, vmax=vmax, colorbar=False, **kw)
+            if contour_file:
+                disp.add_contours(contour_file, levels=[0.5], colors='r', linewidths=0.8)
+            a += 1
+    fig.suptitle(title, color='w', fontsize=12)
+    fig.savefig(out_file, dpi=80, facecolor='k', bbox_inches='tight')
+    plt.close(fig)
+    return out_file
+
+
+def _binary(in_file: str, out_file: str, labels: list=None, ref_file: str=None) -> str:
+    """Binary image from a mask, selected labels of a dseg, or (ref_file) resampled onto another grid."""
+    import nibabel as nib
+    import numpy as np
+    img = nib.load(in_file)
+    d = np.asanyarray(img.dataobj)
+    if labels:
+        m = np.isin(d, labels)
+    elif np.unique(d).size <= 2:
+        m = d > 0
+    else:
+        #an intensity image (template) rather than a mask: keep the bright head/brain, not background noise
+        m = d > 0.2 * np.percentile(d[d > 0], 98)
+    out = nib.Nifti1Image(m.astype(np.uint8), img.affine)
+    if ref_file:
+        from nilearn import image as nimg
+        out = nimg.resample_to_img(out, ref_file, interpolation='nearest', force_resample=True, copy_header=True)
+    nib.save(out, out_file)
+    return out_file
+
+
+def write_report(out_file: str, title: str, sections: list, metrics: dict, files: dict, info: dict):
+    """Write a self-contained HTML report that links the QC figures with relative paths."""
+    import html
+    base = os.path.dirname(out_file)
+    rows = ''.join(f"<tr><td>{html.escape(k)}</td><td>{html.escape(json.dumps(v))}</td></tr>" for k, v in info.items())
+    mrows = ''
+    for space, m in metrics.items():
+        mrows += f"<tr><td>{html.escape(space)}</td>" + ''.join(f"<td>{'' if m.get(k) is None else m[k]}</td>" for k in ('correlation', 'nmi', 'coverage')) + '</tr>'
+    frows = ''.join(f"<li>{html.escape(k)}: <code>{html.escape(os.path.relpath(v, base))}</code></li>" for k, v in files.items())
+    figs = ''
+    for heading, png, text in sections:
+        figs += f"<h2>{html.escape(heading)}</h2><p>{html.escape(text)}</p><img src=\"{html.escape(os.path.relpath(png, base))}\">"
+    doc = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>{html.escape(title)}</title>
+<style>body{{font-family:sans-serif;margin:2em;max-width:1500px}} img{{width:100%;background:#000}}
+table{{border-collapse:collapse}} td,th{{border:1px solid #ccc;padding:4px 8px;text-align:left}} code{{font-size:90%}}</style>
+</head><body>
+<h1>{html.escape(title)}</h1>
+<h2>Registration metrics</h2>
+<p>Computed inside the brain mask. Correlation and normalized mutual information (NMI, 1 = no shared information, 2 = identical)
+are only comparable between scans of the same type; look for outliers across the project.
+Coverage is the fraction of the brain mask inside the image's field of view.</p>
+<table><tr><th>space</th><th>correlation</th><th>NMI</th><th>coverage</th></tr>{mrows}</table>
+{figs}
+<h2>Outputs</h2><ul>{frows}</ul>
+<h2>Processing details</h2><table>{rows}</table>
+</body></html>"""
+    with open(out_file, 'w') as fp:
+        fp.write(doc)
+    return out_file
+
+
+# ******************* MAIN FUNCTION ********************
+def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False, progress: bool=False) -> str:
+    """
+    Register IN_FILE to the nipreps preprocessed T1w with FLIRT, then resample it and its secondary images
+    to T1w and standard space and write QC figures and an HTML report.
+
+    Steps:
+
+    1. pick the registration volume from IN_FILE (``volume``) and optionally run BET on it (``bet``)
+    2. FLIRT the volume to the nipreps ``desc-preproc_T1w`` (brain-masked with ``desc-brain_mask`` by default)
+    3. convert the FLIRT matrix to an ITK affine
+    4. resample IN_FILE and every secondary image to T1w space (affine only) and to each standard space
+       (affine + nipreps ``from-T1w_to-<space>_mode-image_xfm.h5``) with one interpolation each
+    5. write QC figures, metrics and ``<...>_desc-flirt_<suffix>.html``
+
+    :param IN_FILE: fullpath to the main (moving) NIfTI image
     :type IN_FILE: str
 
     :param DATA_DIR: fullpath to the project's data directory (project's 'dataDir' credential)
     :type DATA_DIR: str
 
-    :param FLIRT_PARAMS: fullpath to project's 2D ASL FLIRT parameter file
-    :type FLIRT_PARAMS: str
+    :param CONTROL_FILE: fullpath to the project's <image_type>_flirt_input.json
+    :type CONTROL_FILE: str
 
-    :param bet_params_file: fullpath to project's brain extraction parameter file, defaults to None
-    :type bet_params_file: str, optional
-
-    :param overwrite: flag to overwrite existing files, defaults to False
+    :param overwrite: overwrite existing outputs, defaults to False
     :type overwrite: bool, optional
 
-    :param progress: flag to display command line output providing additional details on the processing status, defaults to False
+    :param progress: verbose mode, defaults to False
     :type progress: bool, optional
 
-    :raises Exception: general error encountered during
+    :return: fullpath to the HTML report, or None if the image was skipped
+    :rtype: str
     """
-    import json
-    from nipype.interfaces import fsl
-    import nipype.pipeline.engine as pe
-    from nipype.interfaces.utility import Function
-    import ants
-    from glob import glob as glob
     import datetime
-    import traceback
+    import shutil
+    import tempfile
+    import nitransforms as nt
 
-    stdImageFile = None
-    stdImage = False
-    performFslRoi = False
-    performBet = False
-    secImage = False
-    refImageFile = None
-    refImage = False
+    params = load_control_file(CONTROL_FILE)
+    main = params['main_image_params']
+    order = _ORDER[params['interpolation'].lower()]
+    if progress:
+        print(f"flirt.py version {VERSION} dated {DATE}, running @ {datetime.datetime.now():%m-%d-%Y %H:%M:%S}")
+        print(f"Main image: {IN_FILE}")
 
+    IN_FILE = os.path.abspath(IN_FILE)
+    DATA_DIR = os.path.abspath(DATA_DIR)
+    if not os.path.isfile(IN_FILE):
+        raise FileNotFoundError(IN_FILE)
 
-    now = datetime.datetime.now()
+    # ---------------- names ----------------
+    inLabels = parse_bids(IN_FILE)
+    sub, ses = inLabels['subject'], inLabels.get('session')
+    outDir = os.path.join(DATA_DIR, 'derivatives', f"sub-{sub}", *([f"ses-{ses}"] if ses else []), main['output_bids_location'])
+    figDir = os.path.join(outDir, 'figures')
+    os.makedirs(figDir, exist_ok=True)
 
-    struc_regexStr = None
-    workFlow = pe.Workflow(name='connect_flirt')
-    b_fslroi = False
+    def out_labels(labels: dict, overrides: dict, **kw) -> dict:
+        d = {k: v for k, v in labels.items() if k != 'extension'}
+        d.update(overrides)
+        d.update(kw)
+        return {k: v for k, v in d.items() if v is not None}
 
-    try:
+    mainOut = out_labels(inLabels, main['output_bids_labels'])
+    suffix = mainOut.get('suffix', inLabels.get('suffix'))
+    report = os.path.join(outDir, build_bids(out_labels(mainOut, {}, description='flirt', extension='html')))
+    if os.path.isfile(report) and not overwrite:
+        print(f"Report already exists, skipping (use --overwrite to redo): {report}")
+        return None
 
+    # ---------------- nipreps anatomy ----------------
+    anat = find_anat(DATA_DIR, params['nipreps_dir'], sub, ses, params['standard_params'])
+    if not anat:
+        raise FileNotFoundError(f"no desc-preproc_T1w and desc-brain_mask for sub-{sub} under {os.path.join(DATA_DIR, params['nipreps_dir'])}; run fMRIPrep/sMRIPrep/ASLPrep first")
+    if progress:
+        print(f"Preprocessed T1w: {anat['t1w']}\nBrain mask: {anat['mask']}")
+
+    # ---------------- secondary images ----------------
+    secondaries = []
+    for sp in params['secondary_image_params']:
+        want = {k: v for k, v in inLabels.items() if k in ('subject', 'session', 'task', 'run', 'echo')}
+        want.update(sp['input_bids_labels'])
+        want.setdefault('extension', 'nii.gz')
+        sec = [f for f in sorted(glob(os.path.join(os.path.dirname(IN_FILE), '*.nii*'))) if f != IN_FILE and _matches(parse_bids(f), want)]
+        if not sec:
+            print(f"WARNING: no secondary image matching {want} next to {IN_FILE}, skipping it")
+            continue
+        if len(sec) > 1:
+            print(f"WARNING: {len(sec)} secondary images match {want}, using {sec[0]}")
+        secondaries.append((sec[0], sp))
         if progress:
-            os.system('echo "\n\nflirt.py version ' + VERSION + ' dated ' + DATE + '\n"')
-            os.system('echo "running @ ' + now.strftime("%m-%d-%Y %H:%M:%S") + '\n"')
-            os.system('echo "Reading JSON Files"')
+            print(f"Secondary image: {sec[0]}")
 
-        # Organize parameter inputs
+    work = tempfile.mkdtemp(prefix='connect_flirt_')
+    files = {}
+    try:
+        # ---------------- 1. registration volume (+ BET) ----------------
+        refVol = os.path.join(outDir, build_bids(out_labels(mainOut, {}, description='ref', extension='nii.gz')))
+        extract_reference_volume(IN_FILE, main.get('volume'), refVol)
+        files['registration volume'] = refVol
+        movingForFlirt = refVol
+        if main.get('bet'):
+            betOpts = main['bet'] if isinstance(main['bet'], dict) else {}
+            betOut = os.path.join(outDir, build_bids(out_labels(mainOut, {}, description='refbrain', extension='nii.gz')))
+            cmd = ['bet', refVol, betOut, '-f', betOpts.get('frac', 0.5)]
+            if betOpts.get('robust', True):
+                cmd.append('-R')
+            if betOpts.get('vertical_gradient'):
+                cmd += ['-g', betOpts['vertical_gradient']]
+            _run(cmd, progress)
+            movingForFlirt = betOut
+            files['registration volume, brain extracted'] = betOut
 
-        with open(FLIRT_PARAMS) as j:
-            flirtFullParams = json.load(j)
-        #additional processing options
-        if 'fslroi' in flirtFullParams:
-            performFslRoi = flirtFullParams.pop('fslroi')
-        if 'bet' in flirtFullParams:
-            performBet = flirtFullParams.pop('bet')
-
-        #get main image parameters
-        if 'main_image_params' in flirtFullParams:
-            mainParams = flirtFullParams.pop('main_image_params')
-
-        #get main FLIRT parameters
-        if 'flirt_params' in flirtFullParams:
-            flirtParams = flirtFullParams.pop('flirt_params')
-
-        #(optional)get secondary image parameters
-        if 'secondary_image_params' in flirtFullParams:
-            secImageParams = flirtFullParams.pop('secondary_image_params')
-            secImage = True
-
-        #(optional) get structural image parameters
-        if 'reference_image_params' in flirtFullParams:
-            refImageParams = flirtFullParams.pop('reference_image_params')
-            refImage = True
-
-        #(optional) get standard image parameters for additional matrix concatenation
-        if 'standard_reference_params' in flirtFullParams:
-            from wsuconnect.data import load as load_data
-            stdImageParams = flirtFullParams.pop('standard_reference_params')
-            stdImage = True
-            if 'type' in stdImageParams:
-                if stdImageParams['type'] == 'FSL':
-                    stdImageFile = os.path.join(FSLDIR,'data','standard',stdImageParams['file'])
-                elif stdImageParams['type'] == 'templateflow':
-                    stdImageFile = str(load_data(os.path.join('templateflow',stdImageParams['file'].split('_')[0],stdImageParams['file'])))
-                elif stdImageParams['type'] == 'file':
-                    stdImageFile = stdImageParams['file']
-                    if not os.path.isfile(stdImageFile) and progress:
-                        os.system('echo "WARNING: reference file specified in parameter file but the file cannot be located - ' + stdImageFile + '"')
-                        os.system('echo "/tSkipping standard transformation and/or concatenation"')
-                        stdImage = False
-                else:
-                    os.system('echo "WARNING: standard reference type not supported"')
-                    os.system('echo "/tSkipping standard transformation and/or concatenation"')
-            else:
-                os.system('echo "WARNING: must specify type in standard_reference_params field"')
-                os.system('echo "/tSkipping standard transformation and/or concatenation"')
-
-        if bet_params_file:
-            with open(bet_params_file) as j:
-                betFullParams = json.load(j)
-            if 'type' in betFullParams:
-                betType = betFullParams.pop('type')
-            if 'bet_params' in betFullParams:
-                betParams = betFullParams.pop('bet_params')
-            else:
-                performBet = False
-
-
-        #check if file exists on local disk
-        mainFile = IN_FILE
-        if not os.path.isfile(mainFile):
-            if progress:
-                os.system('echo "Main Image File Not Found"')
-            return
-        elif progress:
-            os.system('echo "Main Image File Found: ' + mainFile + '"')
-
-        #make output directory structure if it does not exist
-
-        # create file inputs and outputs
-        mainFileDir = os.path.dirname(mainFile)
-        st.subject.get_id(mainFileDir)
-        mainFlirtOutputDir = os.path.join(DATA_DIR,'derivatives', 'sub-' + st.subject.id, 'ses-' + st.subject.sesNum, mainParams['output_bids_location'])#create base path and filename for move
-        mainBetOutputDir = os.path.join(DATA_DIR,'derivatives', 'sub-' + st.subject.id, 'ses-' + st.subject.sesNum, mainParams['output_bids_location'])#create base path and filename for move
-
-
-        workFlow.base_dir = mainFlirtOutputDir
-
-        if not os.path.isdir(mainFlirtOutputDir):
-            os.makedirs(mainFlirtOutputDir)
-        if performBet:
-            if not os.path.isdir(mainBetOutputDir) and bet_params_file:
-                os.makedirs(mainBetOutputDir)
-            os.chdir(mainBetOutputDir)
-
-        #look for accompanying structural data on disk in derivatives
-        if refImage and not refImageParams['type'] == 'std':
-            ref_regexStr = st.mybids.get_bids_filename(**refImageParams['input_bids_labels'])
-            if refImageParams['input_bids_location'] == 'rawdata':
-                refImageFile = glob(os.path.join(os.path.dirname(mainFileDir),'**','*' + ref_regexStr + '*'), recursive=True)
-            elif refImageParams['input_bids_location'] == 'derivatives':
-                refImageFile = glob(os.path.join(os.path.dirname(mainBetOutputDir),'**','*' + ref_regexStr + '*'), recursive=True)
-            else:
-                os.system('echo "ERROR: structural file "bids_location" not supported"')
-                os.system('echo "/tCannot perform FLIRT... exiting"')
-                return
-
-            if refImage:
-                if len(refImageFile) > 0:
-                    refImageFile = refImageFile[0]
-                elif refImageParams['input_bids_location'] == 'rawdata':
-                    os.system('echo "ERROR: structural file ' + os.path.join(os.path.dirname(mainFileDir),'*' + ref_regexStr + '*') + ' not found"')
-                    os.system('echo "/tCannot perform FLIRT... exiting"')
-                    return
-                elif refImageParams['input_bids_location'] == 'derivatives':
-                    os.system('echo "ERROR: structural file ' + os.path.join(os.path.dirname(mainBetOutputDir),'*' + ref_regexStr + '*') + ' not found"')
-                    os.system('echo "/tCannot perform FLIRT... exiting"')
-                    return
-
-            if progress and refImageFile:
-                os.system('echo "Reference Structural File Found: ' + refImageFile + '"')
-
-        elif stdImageFile:
-            refImageFile = stdImageFile
-
+        # ---------------- 2. FLIRT to the T1w ----------------
+        if params['reference_params'].get('use_brain', True):
+            t1Ref = mask_image(anat['t1w'], anat['mask'], os.path.join(work, 'T1w_brain.nii.gz'))
         else:
-            os.system('echo "ERROR: standard reference file not found"')
-            os.system('echo "/tCannot perform FLIRT... exiting"')
-            return
+            t1Ref = anat['t1w']
+        xfmLabels = {k: v for k, v in mainOut.items() if k in ('subject', 'session', 'task', 'acquisition', 'run')}
+        xfmLabels.update({'from': f"{suffix}ref", 'to': 'T1w', 'mode': 'image', 'suffix': 'xfm'})
+        fslMat = os.path.join(outDir, build_bids({**xfmLabels, 'extension': 'mat'}))
+        itkTxt = os.path.join(outDir, build_bids({**xfmLabels, 'extension': 'txt'}))
+        if progress:
+            print('Running FLIRT')
+        run_flirt(movingForFlirt, t1Ref, fslMat, params['flirt_params'], progress=progress)
+        files['FLIRT matrix'] = fslMat
 
+        # ---------------- 3. FLIRT -> ITK ----------------
+        aff = fsl_to_itk(fslMat, movingForFlirt, t1Ref, itkTxt)
+        files['ITK affine'] = itkTxt
 
-        mainBidsLabels = st.mybids.get_bids_labels(mainFile)
-        if secImage:
-            # secBidsLabels = mainBidsLabels.copy()
-            secBidsLabels = {}
-            for k in secImageParams['input_bids_labels'].keys():
-                secBidsLabels[k] = secImageParams['input_bids_labels'][k]
-            for k in mainBidsLabels.keys():
-                if 'task' in k or 'run' in k:
-                    secBidsLabels[k] = mainBidsLabels[k]
-            sec_regexStr = st.mybids.get_bids_filename(**secBidsLabels)
-            secFile = glob(os.path.join(mainFileDir,'*' + sec_regexStr))
-            # secFile = [x for x in secFile if 'acq-' + mainBidsLabels['acquisition'].split('-')[0] in
-            if len(secFile) > 0:
-                secFile = secFile[0]
-            else:
-                os.system('echo "WARNING: secondary image file ' + os.path.join(os.path.dirname(mainFileDir),'*' + sec_regexStr + '*') + ' not found... skipping"')
+        # ---------------- 4. resample ----------------
+        jobs = [(IN_FILE, mainOut, order)] + [
+            (f, out_labels(parse_bids(f), sp.get('output_bids_labels', {})), _ORDER[sp.get('interpolation', params['interpolation']).lower()])
+            for f, sp in secondaries]
+        regT1 = os.path.join(outDir, build_bids(out_labels(mainOut, {}, space='T1w', description='ref', extension='nii.gz')))
+        resample(refVol, [aff], anat['t1w'], regT1, order)
+        outputs = {'T1w': []}
+        for f, labels, o in jobs:
+            out = os.path.join(outDir, build_bids(out_labels(labels, {}, space='T1w', extension='nii.gz')))
+            if progress:
+                print(f"Resampling {os.path.basename(f)} -> {os.path.basename(out)}")
+            resample(f, [aff], anat['t1w'], out, o)
+            _write_json(out.replace('.nii.gz', '.json'), {
+                'Sources': [_source(f, DATA_DIR), _source(anat['t1w'], DATA_DIR)],
+                'SpatialReference': _source(anat['t1w'], DATA_DIR),
+                'Transforms': [_source(itkTxt, DATA_DIR)],
+                'RegistrationVolume': _source(refVol, DATA_DIR),
+                'Interpolation': {0: 'nearest', 1: 'linear', 3: 'cubic spline'}.get(o, o),
+                'FlirtParameters': params['flirt_params']})
+            outputs['T1w'].append(out)
+            files[f"{os.path.basename(f)} in T1w"] = out
 
-            if progress and secFile:
-                os.system('echo "Secondary File Found: ' + secFile + '"')
-
-
-        # **********************************
-        # get single volume for registration (maybe better with mean after running mcflirt?)
-        # **********************************
-        # if_getTotalVols = Function(input_names=["main_file","volume","FSLDIR"],
-        #                      output_names=["vols"],
-        #                      function=get_total_vols)
-        if performFslRoi:
-            if type(mainParams['volume']) is int or mainParams['volume'] == 'center':
-                #nd_getTotalVols = pe.Node(interface=if_getTotalVols, name='get_total_vols')
-                n_gtv = pe.Node(interface=Function(input_names=["main_file","volume","FSLDIR"],
-                                                   output_names=["vols"],
-                                                   function=get_total_vols),
-                                name='get total volumes')
-                n_gtv.inputs.main_file = mainFile
-                n_gtv.inputs.FSLDIR = FSLDIR
-                n_gtv.inputs.volume = mainParams['volume']
-                # res = if_getTotalVols.run()
-
-                # totalVols = res.outputs.total_vols
-
-                # if mainParams['volume'] == 'center':
-                #     vols = int(totalVols/2)
-                # else:
-                #     vols = mainParams['volume']
-                #     if not vols < totalVols:
-                #         print('WARNING: user selected volume #' + str(vols) + ' but the image only contains ' + str(totalVols))
-                #         print('/tDefaulting to volume 1')
-                #         vols = 1
-
-            else:
-                os.system('echo "WARNING: improper volume selection, skipping volume extraction"')
-                vols = None
-
-            if vols:
-                roi_mainBidsLabels = mainBidsLabels.copy()
-                roi_mainBidsLabels['process'] = 'fslroi'
-                roi_mainBidsLabels['description'] = 'vol'
-                for k in mainParams['output_bids_labels'].keys():
-                    roi_mainBidsLabels[k] = mainParams['output_bids_labels'][k]
-                outMainVolFile = os.path.join(mainBetOutputDir,st.mybids.get_bids_filename(subject=st.subject.id,session=st.subject.fullSesNum,**roi_mainBidsLabels))
-
-
-                if os.path.isfile(outMainVolFile) and not overwrite:
-                    mainFile = outMainVolFile
-                    if progress:
-                        os.system('echo "Single volume file already exists: ' + outMainVolFile + '"')
-
-                else:
-                    #fslroi = fsl.ExtractROI(in_file=mainFile,roi_file=outMainVolFile,t_min=vols,t_size=1)
-                    #fslroi.run()
-                    n_fslroi = pe.Node(interface=fsl.ExtractROI(),name='main_fslroi')
-                    n_fslroi.inputs.in_file=mainFile
-                    n_fslroi.inputs.roi_file=outMainVolFile
-                    # n_fslroi.inputs.t_min=vols
-                    n_fslroi.inputs.t_size=1
-                    n_fslroi.terminal_output = 'file_split'
-                    workFlow.connect([(n_fslroi,n_gtv),[('vols','t_min')]])
-                    # if progress:
-                    #     os.system('echo "Creating single volume file from volume #' + str(vols) + ' as ' + outMainVolFile + '"')
-
-                    #write JSON sidecar file
-                    # d = {}
-                    # d['Sources'] = ['bids:raw:' + fslroi.inputs.in_file.split(DATA_DIR + os.sep)[1]]
-                    # d['FslRoiParameters'] = {'t_min': vols, 't_size': 1}
-                    # d['SkullStripped'] = 'false'
-                    # for k in mainParams['output_json_values'].keys():
-                    #     d[k] = mainParams['output_json_values'][k]
-                    # with open(fslroi.inputs.roi_file.split('.')[0] + '.json', 'w') as fp:
-                    #     json.dump(d, fp, indent=4)
-
-                    # mainFile = fslroi.inputs.roi_file
-                    b_fslroi = True
-
-
-        # **********************************
-        # perform BET on main input
-        # **********************************
-        if performBet:
-            bet_mainBidsLabels = mainBidsLabels.copy()
-            if betType == 'FSL':
-                bet_mainBidsLabels['process'] = 'fslbet'
-            elif betType == 'ANTs':
-                bet_mainBidsLabels['process'] = 'ants'
-            elif betType == 'ANTsPyNet':
-                bet_mainBidsLabels['process'] = 'antspynet'
-
-
-            bet_mainBidsLabels['resolution'] = 'lo'
-            if performFslRoi:
-                bet_mainBidsLabels['description'] = 'vol-' + str(vols) + '-brain'
-            else:
-                bet_mainBidsLabels['description'] = 'brain'
-
-            for k in mainParams['output_bids_labels'].keys():
-                bet_mainBidsLabels[k] = mainParams['output_bids_labels'][k]
-
-            mainFile_brain = os.path.join(mainBetOutputDir,st.mybids.get_bids_filename(subject=st.subject.id,session=st.subject.fullSesNum,**bet_mainBidsLabels))
-
-            bet_mainBidsLabels['suffix'] = 'mask'
-            mainFile_brainmask = os.path.join(mainBetOutputDir,st.mybids.get_bids_filename(subject=st.subject.id,session=st.subject.fullSesNum,**bet_mainBidsLabels))
-
-            #continue with BET?
-            if os.path.isfile(mainFile_brain) and not overwrite:
+        regStd = {}
+        for sp in params['standard_params']:
+            space, res = sp['space'], sp.get('resolution')
+            std = anat['standard'].get(space, {})
+            if not std.get('xfm'):
+                print(f"WARNING: no from-T1w_to-{space}_mode-image_xfm.h5 in {anat['anat_dir']}; add {space} to fMRIPrep --output-spaces. Skipping {space}.")
+                continue
+            ref = std.get('ref') or _templateflow_ref(space, res)
+            if not ref:
+                print(f"WARNING: no {space} reference grid found, skipping {space}")
+                continue
+            h5 = nt.manip.load(std['xfm'], fmt='itk')
+            chain = list(h5.transforms) + [aff]
+            outputs[space] = []
+            regStd[space] = (os.path.join(outDir, build_bids(out_labels(mainOut, {}, space=space, resolution=res, description='ref', extension='nii.gz'))), ref, std.get('mask'))
+            resample(refVol, chain, ref, regStd[space][0], order)
+            for f, labels, o in jobs:
+                out = os.path.join(outDir, build_bids(out_labels(labels, {}, space=space, resolution=res, extension='nii.gz')))
                 if progress:
-                    os.system('echo "Skipping BET: brain extracted file found: ' + mainFile_brain + '"')
-                mainFile = mainFile_brain
+                    print(f"Resampling {os.path.basename(f)} -> {os.path.basename(out)}")
+                resample(f, chain, ref, out, o)
+                _write_json(out.replace('.nii.gz', '.json'), {
+                    'Sources': [_source(f, DATA_DIR)],
+                    'SpatialReference': _source(ref, DATA_DIR) if ref.startswith(DATA_DIR) else os.path.basename(ref),
+                    'Transforms': [_source(std['xfm'], DATA_DIR), _source(itkTxt, DATA_DIR)],
+                    'RegistrationVolume': _source(refVol, DATA_DIR),
+                    'Interpolation': {0: 'nearest', 1: 'linear', 3: 'cubic spline'}.get(o, o)})
+                outputs[space].append(out)
+                files[f"{os.path.basename(f)} in {space}"] = out
 
+        # ---------------- 5. QC ----------------
+        nSlices = params['qc'].get('slices', 7)
+        sections = []
+        metrics = {'T1w': registration_metrics(regT1, anat['t1w'], anat['mask'])}
+        if anat['dseg']:
+            contour = _binary(anat['dseg'], os.path.join(work, 'wm.nii.gz'), labels=[2])
+            contourText = 'Red line: white matter boundary from the nipreps segmentation'
+        else:
+            contour = anat['mask']
+            contourText = 'Red line: nipreps brain mask'
+
+        png = os.path.join(figDir, build_bids(out_labels(mainOut, {}, description='coreg', extension='png')))
+        qc_figure([('T1w', anat['t1w'], 'gray'), (f'{suffix} in T1w', regT1, 'gray')], contour, png,
+                  f"sub-{sub} {'ses-' + ses if ses else ''}: {suffix} -> T1w (FLIRT)", nSlices, cut_extent=regT1)
+        sections.append(('Registration to T1w', png, f"The same contour is drawn on the T1w (top) and the registered {suffix} (bottom) in each view; it should follow the same anatomy in both. {contourText}."))
+
+        for f, labels, o in jobs[1:]:
+            reg = os.path.join(outDir, build_bids(out_labels(labels, {}, space='T1w', extension='nii.gz')))
+            png2 = os.path.join(figDir, build_bids(out_labels(labels, {}, description='coreg', extension='png')))
+            secName = '_'.join(p for p in os.path.basename(reg).split('_') if not p.startswith(('sub-', 'ses-', 'space-')))
+            qc_figure([(f"{secName.split('.')[0]} in T1w", reg, 'viridis', anat['t1w'])], contour, png2,
+                      os.path.basename(reg), nSlices, cut_extent=reg)
+            sections.append((f"{os.path.basename(f)} in T1w", png2, f"Secondary image resampled with the main image's registration. {contourText}."))
+
+        for space, (reg, ref, stdMask) in regStd.items():
+            metrics[space] = registration_metrics(reg, ref, stdMask)
+            stdDseg = anat['standard'][space].get('dseg')
+            if stdDseg:
+                stdContour = _binary(stdDseg, os.path.join(work, f'{space}_wm.nii.gz'), labels=[2])
+                stdText = 'The red line is the white matter boundary from the nipreps segmentation in this space'
             else:
-                if progress:
-                    os.system('echo "Performing BET on ' + mainFile + '"')
-                    os.system('echo "\tOUTPUT: ' + mainFile_brain + '"')
-
-                if betType == 'FSL':
-                    n_bet = pe.Node(interface=fsl.BET(**betParams),name='main_bet')
-                    n_bet.inputs.out_file = mainFile_brain
-                    n_bet.inputs.out_file_mask
-                    n_bet.terminal_output = 'file_split'
-                    if b_fslroi:
-                        workFlow.connect([(n_fslroi,n_bet,[('roi_file','in_file')])])
-                    else:
-                        n_bet.inputs.in_file = mainFile
-                        workFlow.add_nodes([n_bet])
-
-                #ANTs
-                elif betType == 'ANTs':
-                    btr = ants.segmentation.BrainExtraction(**betParams)
-                    tmp_newMainFile = mainFile
-
-                    #best performance with coronal images
-                    btrFlirtFlag = False
-                    if not 'acq-cor' in mainFile:
-                        if 'acq-ax' in mainFile:
-                            if 'axial' in mainFile:
-                                tmp_newMainFile = tmp_newMainFile.replace('axial','coronal')
-                            else:
-                                tmp_newMainFile = tmp_newMainFile.replace('ax','cor')
-                        elif 'acq-sag' in mainFile:
-                            if 'sagittal' in mainFile:
-                                tmp_newMainFile = tmp_newMainFile.replace('sagittal','coronal')
-                            else:
-                                tmp_newMainFile = tmp_newMainFile.replace('sag','cor')
-                        if os.path.isfile(tmp_newMainFile):
-                            btr.inputs.anatomical_image = tmp_newMainFile
-                            btrFlirtFlag = True
-                    else:
-                        btr.inputs.anatomical_image = mainFile
-                        btrFlirtFlag = True
-
-                    if btrFlirtFlag:
-                        betInFile = btr.inputs.anatomical_image
-                        betOutFile = mainFile_brain
-                        btr.run()
-                        f = glob(os.path.join(os.getcwd(),'ants*BrainExtractionBrain.nii.gz'))
-
-                    #register coronal with input T1 image
-                    if btrFlirtFlag and not 'acq-cor' in mainFile:
-                        flt = fsl.FLIRT(**flirtParams)
-                        flt.inputs.in_file = btr.inputs.anatomical_image
-                        flt.inputs.reference = mainFile
-                        flt.inputs.interp = 'trilinear'
-                        flt.inputs.dof = 7
-                        flt.inputs.searchr_x = [-90, 90]
-                        flt.inputs.searchr_y = [-90, 90]
-                        flt.inputs.searchr_z = [-90, 90]
-                        flt.inputs.bins = 256
-                        flt.inputs.cost = 'corratio'
-                        flt.inputs.cost_func = 'mutualinfo'
-                        flt.inputs.out_matrix_file = os.path.join(mainBetOutputDir,'reg','tmp_to_axial' + '.mat')
-                        flt.inputs.out_file = os.path.join(mainBetOutputDir,'reg','tmp_axial.nii.gz')
-
-                        if not os.path.isdir(os.path.dirname(flt.inputs.out_file)):
-                            os.makedirs(os.path.dirname(flt.inputs.out_file))
-                        flt.run()
-
-
-                    else:
-                        f = glob(os.path.join(os.getcwd(),'ants*BrainExtractionBrain.nii.gz'))
-                        if f:
-                            os.rename(f,mainFile_brain)
-
-
-                elif betType == 'ANTsPyNet':
-                    n_bet = pe.Node(interface=Function(input_names=["main_file","main_file_brain","main_file_brainmask","bet_params","bet_full_params","REALPATH"],
-                                                                  output_names=["out_file","out_file_mask"],
-                                                                  function=do_antspynet_bet),
-                                                name='main_bet')
-                    n_bet.inputs.main_file_brain = mainFile_brain
-                    n_bet.inputs.main_file_brainmask = mainFile_brainmask
-                    n_bet.inputs.bet_params = betParams
-                    n_bet.inputs.bet_full_params = betFullParams
-                    n_bet.inputs.REALPATH = REALPATH
-                    n_bet.terminal_output = 'file_split'
-                    if b_fslroi:
-                        workFlow.connect([(n_fslroi,n_bet,[('roi_file','main_file')])])
-                    else:
-                        n_bet.inputs.main_file = mainFile
-                        workFlow.add_nodes([n_bet])
-
-
-                #write JSON sidecar file
-                # d = {}
-                # d['BetProgram'] = betType
-                # d['BetParameters'] = betParams.copy()
-                # if 'derivatives' in betInFile:
-                #     d['Sources'] = 'bids:derivatives:' + betInFile.split(DATA_DIR + os.sep)[1]
-                # else:
-                #     d['Sources'] = 'bids:raw:' + betInFile.split(DATA_DIR + os.sep)[1]
-                # d['SkullStripped'] = True
-                # d['Type'] = 'Brain'
-                # for k in mainParams['output_json_values'].keys():
-                #     d[k] = mainParams['output_json_values'][k]
-
-                # with open(betOutFile.split('.')[0] + '.json', 'w') as fp:
-                #     json.dump(d, fp, indent=4)
-
-
-
-                # create brain mask (all but antspynet)
-                # ----------------------------------
-                if betType == 'FSL':
-                    n_fslmaths1 = pe.Node(interface=fsl.ImageMaths(),name='main_create_brainmask')
-                    n_fslmaths1.inputs.out_file = mainFile_brainmask
-
-
-                    workFlow.connect([(n_bet,n_fslmaths1,[('out_file','in_file')])])
-
-                elif betType == 'ANTs':
-                    if btrFlirtFlag and not 'acq-cor' in mainFile:
-                        #apply registration to brain mask and mainFile (input image)
-                        f = glob(os.path.join(os.getcwd(),'ants*BrainExtractionMask.nii.gz'))
-                        if f and len(f) == 1:
-                            applyxfm = fsl.ApplyXFM()
-                            applyxfm.inputs.in_file = f[0]
-                            applyxfm.inputs.reference = mainFile
-                            applyxfm.inputs.apply_xfm = True
-                            # applyBidsLabels = fltBidsLabels.copy()
-                            applyxfm.inputs.out_file = os.path.join(mainFile_brainmask)
-                            applyxfm.inputs.in_matrix_file = flt.inputs.out_matrix_file
-
-                            applyxfm.run()
-
-                            betOutFile = mainFile_brain
-
-
-                            os.system('fslmaths ' + mainFile_brainmask + ' -bin ' + mainFile_brainmask)
-                            os.system('fslmaths ' + mainFile + ' -mas ' + mainFile_brainmask + ' ' + mainFile_brain)
-                    else:
-                        f = glob(os.path.join(os.getcwd(),'ants*BrainExtractionMask.nii.gz'))
-                        if f and len(f) == 1:
-                            os.rename(f[0],mainFile_brainmask)
-
-                # if 'anat' in mainBetOutputDir:
-                #     if not os.path.isfile(os.path.join(mainBetOutputDir,os.path.basename(mainFile))):
-                #         shutil.copyfile(mainFile,os.path.join(mainBetOutputDir,os.path.basename(mainFile)))
-                #     if not os.path.isfile(os.path.join(mainBetOutputDir,os.path.basename(mainFile).split('.')[0] + '_brain.nii.gz')):
-                #         shutil.copyfile(mainFile_brain,os.path.join(mainBetOutputDir,os.path.basename(mainFile).split('.')[0] + '_brain.nii.gz'))
-
-
-
-
-
-
-
-                #write corresponding JSON file
-                # d['Sources'] = [d['Sources'],
-                #     'bids:derivatives:' + betOutFile.split(DATA_DIR + os.sep)[1]]
-                # d['SkullStripped'] = True
-                # d['Type'] = 'Brain'
-                # for k in mainParams['output_json_values'].keys():
-                #     d[k] = mainParams['output_json_values'][k]
-
-                # with open(mainFile_brainmask.split('.')[0] + '.json', 'w') as fp:
-                #     json.dump(d, fp, indent=4)
-
-                # mainFile = mainFile_brain
-
-
-                # apply brain mask to secondary image?
-                # -------------------------------
-                if secImage:
-                    secBidsLabels = st.mybids.get_bids_labels(secFile)
-                    secBidsLabels['process'] = bet_mainBidsLabels['process']
-                    secBidsLabels['resolution'] = 'lo'
-                    secBidsLabels['description'] = 'brain'
-                    secBidsLabels['extension'] = 'nii.gz'
-                    secFile_brain = os.path.join(mainBetOutputDir,st.mybids.get_bids_filename(subject=st.subject.id,session=st.subject.fullSesNum,**secBidsLabels))
-
-
-                    n_fslmaths = pe.Node(interface=fsl.ImageMaths(),name='sec_apply_brainmask')
-                    n_fslmaths.inputs.in_file = secFile
-                    n_fslmaths.inputs.out_file = secFile_brain
-
-                    if betType == 'FSL':
-                        workFlow.connect([(n_fslmaths1,n_fslmaths,[('out_file','mask_file')])])
-
-                    elif betType == "ANTsPyNet":
-                        workFlow.connect([(n_bet,n_fslmaths,[('out_file_mask','mask_file')])])
-
-
-                    # os.system('fslmaths ' + secFile + ' -mas ' + mainFile_brainmask + ' ' + secFile_brain)
-
-                    # #write corresponding JSON file
-                    # d = {}
-                    # d['BetProgram'] = betType
-                    # d['BetParameters'] = betParams.copy()
-                    # d['Sources'] = ['bids:raw:' + secFile.split(DATA_DIR + os.sep)[1],
-                    #                 'bids:derivatives:' + mainFile_brainmask.split(DATA_DIR + os.sep)[1]]
-                    # d['SkullStripped'] = True
-                    # d['Type'] = 'Brain'
-                    # for k in mainParams['output_json_values'].keys():
-                    #     d[k] = mainParams['output_json_values'][k]
-
-                    # with open(secFile_brain.split('.')[0] + '.json', 'w') as fp:
-                    #     json.dump(d, fp, indent=4)
-
-                    # secFile = secFile_brain
-
-
-        # **********************************
-        # run FLIRT on Main Image Input
-        # **********************************
-
-        ###neeed to check if output exists?????
-        if refImageFile:
-            n_flt = pe.Node(interface=fsl.FLIRT(**flirtParams),name='main_reg')
-            n_flt.inputs.reference = refImageFile
-            n_flt.terminal_output = 'file_split'
-
-
-
-
-            fltBidsLabels = mainBidsLabels.copy()
-
-            if refImageParams['type'] == 'std':
-                for k in stdImageParams['output_bids_labels'].keys():
-                    fltBidsLabels[k] = stdImageParams['output_bids_labels'][k]
-                if performFslRoi and 'brain' in mainFile:
-                    fltBidsLabels['description'] = 'vol-' + str(vols) + '-brain'
-                elif performFslRoi:
-                    fltBidsLabels['description'] = 'vol-' + str(vols)
-                elif 'brain' in mainFile:
-                    fltBidsLabels['description'] = 'brain'
-
-            else:
-                for k in refImageParams['output_bids_labels'].keys():
-                    fltBidsLabels[k] = refImageParams['output_bids_labels'][k]
-                if performFslRoi and 'brain' in mainFile:
-                    fltBidsLabels['description'] = 'vol-' + str(vols) + '-brain'
-                elif performFslRoi:
-                    fltBidsLabels['description'] = 'vol-' + str(vols)
-                elif 'brain' in mainFile:
-                    fltBidsLabels['description'] = 'brain'
-            n_flt.inputs.out_file = os.path.join(mainFlirtOutputDir,st.mybids.get_bids_filename(subject=st.subject.id,session=st.subject.fullSesNum,**fltBidsLabels))
-            inputMatrixBase = st.mybids.get_bids_labels(IN_FILE)
-            if 'acquisition' in inputMatrixBase.keys():
-                inputMatrixBase = inputMatrixBase['acquisition'] + '-'
-            else:
-                inputMatrixBase = ''
-
-
-            for k in mainBidsLabels.keys():
-                if 'task' in k:
-                    mainParams['out_matrix_base'] = mainParams['out_matrix_base'] + '_task-' + mainBidsLabels[k]
-                if 'run' in k:
-                    mainParams['out_matrix_base'] = mainParams['out_matrix_base'] + '_run-' + mainBidsLabels[k]
-            if refImageParams['type'] == 'std':
-                n_flt.inputs.out_matrix_file = os.path.join(mainFlirtOutputDir,inputMatrixBase + mainParams['out_matrix_base'] + '2' + stdImageParams['out_matrix_suffix'] + '.mat')
-            else:
-                n_flt.inputs.out_matrix_file = os.path.join(mainFlirtOutputDir,inputMatrixBase + mainParams['out_matrix_base'] + '2' + refImageParams['out_matrix_base'] + '.mat')
-
-
-            if os.path.isfile(n_flt.inputs.out_matrix_file) and not overwrite:
-                if progress:
-                    os.system('echo "Skipping FLIRT: registration matrix file found: ' + n_flt.inputs.out_matrix_file + '"')
-
-            else:
-                # if b_fslroi:
-                workFlow.connect([(n_bet,n_flt,[('out_file','in_file')])])
-                # else:
-                #     n_flt.inputs.in_file = mainFile
-                # if progress:
-                #     os.system('echo "\tSuccess!"')
-
-
-                # invert registration matrix
-                # ----------------------------------
-                n_invt = pe.Node(interface=fsl.ConvertXFM(),name="main_reg_invert")
-
-                n_invt.inputs.invert_xfm = True
-                if refImageParams['type'] == 'std':
-                    n_invt.inputs.out_file = os.path.join(mainFlirtOutputDir,stdImageParams['out_matrix_suffix'] + '2' + inputMatrixBase + mainParams['out_matrix_base'] + '.mat')
-                else:
-                    n_invt.inputs.out_file = os.path.join(mainFlirtOutputDir,refImageParams['out_matrix_base'] + '2' + inputMatrixBase + mainParams['out_matrix_base'] + '.mat')
-
-
-                if not os.path.isfile(n_invt.inputs.out_file) or overwrite:
-                    workFlow.connect([(n_flt,n_invt,[('out_matrix_file','in_file')])])
-
-                #capture image of flirt results
-                n_pngAppend = pe.Node(interface=Function(input_names=["in_file","reference","out_file"],
-                                                                  output_names=[],
-                                                                  function=st.flirt_pngappend),
-                                                name='main_reg_overlay')
-                n_pngAppend.inputs.out_file = os.path.join(mainFlirtOutputDir,os.path.basename(n_flt.inputs.out_matrix_file).split('.')[0] + '.png')
-
-                n_pngAppend.inputs.reference=refImageFile
-                workFlow.connect([(n_flt,n_pngAppend,[('out_file','in_file')])])
-
-            # apply registration to secondary image
-            # ----------------------------------
-            if secImage:
-                n_applyXfm = pe.Node(interface=fsl.ApplyXFM(),name='sec_reg_apply')
-                n_applyXfm.inputs.apply_xfm = True
-                applyBidsLabels = fltBidsLabels.copy()
-                for k in secImageParams['output_bids_labels'].keys():
-                    applyBidsLabels[k] = secImageParams['output_bids_labels'][k]
-                n_applyXfm.inputs.out_file = os.path.join(mainFlirtOutputDir,st.mybids.get_bids_filename(subject=st.subject.id,session=st.subject.fullSesNum,**applyBidsLabels))
-
-                workFlow.connect([(n_fslmaths,n_applyXfm,[('out_file','in_file')])])
-                n_applyXfm.inputs.reference = refImageFile
-                workFlow.connect([(n_flt,n_applyXfm,[('out_matrix_file','in_matrix_file')])])
-
-
-                # if os.path.isfile(applyxfm.inputs.out_file) and not overwrite:
-                #     if progress:
-                #         os.system('echo "Skipping APPLYXFM: output transformed file already exists: ' + applyxfm.inputs.out_file + '"')
-
-                # else:
-                #     if progress:
-                #         os.system('echo "Applying transformation to secondary image to produce ' + applyxfm.inputs.out_file + '"')
-                #     applyxfm.run()
-
-                    # write JSON sidecar
-                    # d['Sources'] = [d['Sources'],
-                    #                 'bids:derivatives:' + applyxfm.inputs.in_matrix_file.split(DATA_DIR + os.sep)[1]]
-                    # with open(applyxfm.inputs.out_file.split('.')[0] + '.json', 'w') as fp:
-                    #     json.dump(d, fp, indent=4)
-
-
-                    # capture image of FLIRT results
-
-                for k in mainBidsLabels.keys():
-                    if 'task' in k:
-                        secImageParams['out_matrix_base'] = secImageParams['out_matrix_base'] + '_task-' + mainBidsLabels[k]
-                    if 'run' in k:
-                        secImageParams['out_matrix_base'] = secImageParams['out_matrix_base'] + '_run-' + mainBidsLabels[k]
-                #capture image of flirt results
-                n_pngAppend2 = pe.Node(interface=Function(input_names=["in_file","reference","out_file"],
-                                                                  output_names=[],
-                                                                  function=st.flirt_pngappend),
-                                                name='sec_reg_overlay')
-                n_pngAppend2.inputs.out_file = os.path.join(mainFlirtOutputDir,os.path.basename(n_flt.inputs.out_matrix_file).split('.')[0].replace(mainParams['out_matrix_base'],secImageParams['out_matrix_base']) + '.png')
-
-
-                n_pngAppend2.inputs.reference=refImageFile
-                workFlow.connect([(n_flt,n_pngAppend2,[('out_file','in_file')])])
-
-
-
-            # concatenate reference-to-standard to input-to-reference
-            # ----------------------------------
-            if not refImageParams['type'] == "std" and stdImageFile:
-                strucRegPath = os.path.join(os.path.dirname(mainFlirtOutputDir),'anat')
-                strucRegMatrix = refImageParams['out_matrix_base'] + '2' + stdImageParams['out_matrix_suffix'] + '.mat'
-                strucRegMatrix = glob(os.path.join(os.path.dirname(os.path.dirname(mainFlirtOutputDir)),'**',strucRegMatrix), recursive=True)[0]
-                if not os.path.isfile(strucRegMatrix):
-                    os.system('echo "Warning: cannot find structural registration file ' + strucRegMatrix + '"')
-                    os.system('echo "Skipping matrix concatenation"')
-                    return
-
-                if progress:
-                    os.system('echo "Structural to standard registration found: ' + strucRegMatrix + '"')
-
-                #find concat input-to-reference with reference-to-standard
-                n_cvt = pe.Node(interface=fsl.ConvertXFM(),name='main_reg_concat')
-                n_cvt.inputs.in_file2 = strucRegMatrix
-                n_cvt.inputs.concat_xfm = True
-                n_cvt.inputs.out_file = os.path.join(mainFlirtOutputDir,inputMatrixBase + mainParams['out_matrix_base'] + '2' + stdImageParams['out_matrix_suffix'] + '.mat')
-
-
-                workFlow.connect([(n_flt,n_cvt,[('out_matrix_file','in_file')])])
-
-
-                # if not os.path.isfile(invt.inputs.out_file) or overwrite:
-                #     invt.run()
-                #     if progress:
-                #         os.system('echo "\tSuccess!"')
-
-                #find inverse
-                n_invt2 = pe.Node(interface=fsl.ConvertXFM(),name='main_reg_concat_invert')
-                n_invt2.inputs.invert_xfm = True
-                n_invt2.inputs.out_file = os.path.join(mainFlirtOutputDir,stdImageParams['out_matrix_suffix'] + '2' + inputMatrixBase + mainParams['out_matrix_base'] + '.mat')
-
-
-                workFlow.connect([(n_cvt,n_invt2,[('out_file','in_file')])])
-
-
-                # if not os.path.isfile(invt.inputs.out_file) or overwrite:
-                #     invt.run()
-
-
-                #apply input-to-standard to input
-                n_applyXfm2 = pe.Node(interface=fsl.ApplyXFM(),name='main_reg_concat_apply')
-
-                n_applyXfm2.inputs.apply_xfm = True
-
-                applyBidsLabels = mainBidsLabels.copy()
-                for k in refImageParams['output_bids_labels'].keys():
-                    applyBidsLabels[k] = stdImageParams['output_bids_labels'][k]
-                n_applyXfm2.inputs.out_file = os.path.join(mainFlirtOutputDir,st.mybids.get_bids_filename(subject=st.subject.id,session=st.subject.fullSesNum,**applyBidsLabels))
-
-                n_applyXfm2.inputs.reference = stdImageFile
-
-                workFlow.connect([(n_bet,n_applyXfm2,[('out_file','in_file')])])
-                workFlow.connect([(n_cvt,n_applyXfm2,[('out_file','in_matrix_file')])])
-
-
-
-                # if os.path.isfile(applyxfm.inputs.out_file) and not overwrite:
-                #     if progress:
-                #         os.system('echo "Skipping APPLYXFM: output transformed file already exists: ' + applyxfm.inputs.out_file + '"')
-
-                # else:
-                #     if progress:
-                #         os.system('echo "Applying ' + applyxfm.inputs.in_matrix_file + ' to ' + applyxfm.inputs.in_file + '"')
-                #         os.system('echo "\tOut File: ' + applyxfm.inputs.out_file + '"')
-                #     applyxfm.run()
-
-                #     #write JSON sidecar
-                #     d = {}
-                #     d['Sources'] = ['bids:derivatives:' + applyxfm.inputs.in_file.split(DATA_DIR + os.sep)[1],
-                #                     'bids:derivatives:' + applyxfm.inputs.in_matrix_file.split(DATA_DIR + os.sep)[1]]
-                #     d['SpatialReference'] = 'file:' + applyxfm.inputs.reference
-                #     if 'brain' in flt.inputs.in_file:
-                #         d['SkullStripped'] = True
-                #         d['Type'] = 'Brain'
-                #     else:
-                #         d['SkullStripped'] = False
-                #     d['RegistrationFiles'] = ['bids:derivatives:' + flt.inputs.out_matrix_file.split(DATA_DIR + os.sep)[1],
-                #                             'bids:derivatives:' + applyxfm.inputs.in_matrix_file.split(DATA_DIR + os.sep)[1]]
-                #     for k in stdImageParams['output_json_values'].keys():
-                #         d[k] = stdImageParams['output_json_values'][k]
-                #     with open(applyxfm.inputs.out_file.split('.')[0] + '.json', 'w') as fp:
-                #         json.dump(d, fp, indent=4)
-
-                    #create registration png
-                n_pngAppend3 = pe.Node(interface=Function(input_names=["in_file","reference","out_file"],
-                                                                output_names=[],
-                                                                function=st.flirt_pngappend),
-                                        name='main_reg_concat_overlay')
-                n_pngAppend3.inputs.out_file = os.path.join(mainFlirtOutputDir,os.path.basename(n_cvt.inputs.out_file).split('.')[0] + '.png')
-
-                n_pngAppend3.inputs.reference=stdImageFile
-
-                workFlow.connect([(n_applyXfm2,n_pngAppend3,[('out_file','in_file')]) ])
-
-
-                # (OPTIONAL) Apply to secondary image
-                if secImage:
-                    n_applyXfm3 = pe.Node(interface=fsl.ApplyXFM(),name='sec_reg_concat_apply')
-
-                    n_applyXfm3.inputs.apply_xfm = True
-
-                    for k in secImageParams['output_bids_labels'].keys():
-                        applyBidsLabels[k] = secImageParams['output_bids_labels'][k]
-                    n_applyXfm3.inputs.out_file = os.path.join(mainFlirtOutputDir,st.mybids.get_bids_filename(subject=st.subject.id,session=st.subject.fullSesNum,**applyBidsLabels))
-
-                    n_applyXfm3.inputs.reference = stdImageFile
-
-                    workFlow.connect([(n_fslmaths,n_applyXfm3,[('out_file','in_file')])])
-                    workFlow.connect([(n_cvt,n_applyXfm3,[('out_file','in_matrix_file')])])
-
-
-
-                    # if os.path.isfile(applyxfm.inputs.out_file) and not overwrite:
-                    #     if progress:
-                    #         os.system('echo "Skipping APPLYXFM: output transformed file already exists: ' + applyxfm.inputs.out_file + '"')
-
-                    # else:
-                    #     if progress:
-                    #         os.system('echo "Applying ' + applyxfm.inputs.in_matrix_file + ' to ' + applyxfm.inputs.in_file + '"')
-                    #         os.system('echo "\tOut File: ' + applyxfm.inputs.out_file + '"')
-                    #     applyxfm.run()
-
-                    #     #write JSON sidecar
-                    #     l = d['Sources']
-                    #     l.append('bids:derivatives:' + applyxfm.inputs.in_file.split(DATA_DIR + os.sep)[1])
-                    #     d['Sources'] = l
-                    #     with open(applyxfm.inputs.out_file.split('.')[0] + '.json', 'w') as fp:
-                    #         json.dump(d, fp, indent=4)
-
-
-                    n_pngAppend4 = pe.Node(interface=Function(input_names=["in_file","reference","out_file"],
-                                                                output_names=[],
-                                                                function=st.flirt_pngappend),
-                                        name='sec_reg_concat_overlay')
-                    n_pngAppend4.inputs.out_file = os.path.join(mainFlirtOutputDir,os.path.basename(n_cvt.inputs.out_file).split('.')[0].replace(mainParams['out_matrix_base'],secImageParams['out_matrix_base']) + '.png')
-
-
-                    n_pngAppend4.inputs.reference=stdImageFile
-                    workFlow.connect([(n_applyXfm3,n_pngAppend4,[('out_file','in_file')])])
-
-
-
-
-
-            #remove lingering matrix files left in the current working directory
-            # for f in glob(os.path.join(os.getcwd(),'sub-' + subName + '*.mat')):
-            #     os.remove(f)
-
-            # outputFileList = glob(os.path.join(mainFlirtOutputDir,'*'))
-            # if os.path.isdir(mainBetOutputDir):
-            #     outputFileList.extend(glob(os.path.join(mainBetOutputDir,'*')))
-            # os.system('echo "\n\nFLIRT (flirt.py, version ' + VERSION + ' ' + DATE + ') has successfully completed for input file: ' + mainFile + '\nThe files that have been produced:"')
-            # print('\t',end='')
-            # print(*outputFileList, sep = "\n\t")
-            workFlow.run()
-            workFlow.write_graph(graph2use='flat')
-            workFlow.write_graph(dotfilename='graph.dot', graph2use='hierarchical', format='png', simple_form=True)
-
-
-    except Exception as e:
-        exc_type, exc_obj, exc_tb = sys.exc_info()
-        filename = exc_tb.tb_frame.f_code.co_filename
-        lineno = exc_tb.tb_lineno
-        print(f"Exception occurred in file: {filename}, line: {lineno}")
-        print(f"\tException type: {exc_type.__name__}")
-        print(f"\tException message: {e}")
-        traceback.print_exc()
-        # sys.stdout = orig_stdout
-        #
-
-        # sys.stdout = orig_stdout
-        # with open(os.path.join(mainFlirtOutputDir,'flirt.log'), 'a') as logFile:
-        #     print('Got stdout: \n{0}'.format(bytes.getvalue().decode('utf-8')), file=logFile)
-        return
-
-    # sys.stdout = orig_stdout
-    # with open(os.path.join(mainFlirtOutputDir,'flirt.log'), 'a') as logFile:
-    #     print('Got stdout: \n{0}'.format(bytes.getvalue().decode('utf-8')), file=logFile)
-
+                stdContour = stdMask or _binary(ref, os.path.join(work, f'{space}_mask.nii.gz'))
+                stdText = 'The red line is the brain mask in this space'
+            png3 = os.path.join(figDir, build_bids(out_labels(mainOut, {}, space=space, description='norm', extension='png')))
+            qc_figure([(space, ref, 'gray'), (f'{suffix} in {space}', reg, 'gray')], stdContour, png3,
+                      f"sub-{sub} {'ses-' + ses if ses else ''}: {suffix} -> {space}", nSlices, cut_extent=reg)
+            sections.append((f"Normalization to {space}", png3, f"{stdText}, drawn on the standard-space T1w (top) and the normalized image (bottom)."))
+
+        qcJson = os.path.join(outDir, build_bids(out_labels(mainOut, {}, description='flirtqc', extension='json')))
+        info = {'flirt.py version': VERSION, 'run at': datetime.datetime.now().isoformat(timespec='seconds'),
+                'main image': IN_FILE, 'secondary images': [f for f, _ in secondaries],
+                'preprocessed T1w': anat['t1w'], 'brain mask': anat['mask'],
+                'standard transforms': {k: v['xfm'] for k, v in anat['standard'].items()},
+                'registration volume': main.get('volume'), 'bet': main.get('bet', False),
+                'flirt parameters': params['flirt_params'], 'interpolation': params['interpolation']}
+        _write_json(qcJson, {'metrics': metrics, 'report': report, **info})
+        files['QC metrics'] = qcJson
+        title = f"FLIRT registration: {os.path.basename(IN_FILE)}"
+        write_report(report, title, sections, metrics, files, info)
+        print(f"SUCCESS: report written to {report}")
+        return report
+
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ******************* GROUP QC SUMMARY ********************
+def qc_summary(data_dir: str, image_type: str, out_base: str=None) -> str:
+    """
+    Collect every ``*_desc-flirtqc_<suffix>.json`` for an image type into one TSV and one HTML page,
+    sorted so the lowest T1w correlation (most likely misregistration) is first.
+
+    :param data_dir: fullpath to the project's data directory
+    :type data_dir: str
+
+    :param image_type: output folder name used in the control file (``output_bids_location``, e.g. ``apt``)
+    :type image_type: str
+
+    :param out_base: fullpath without extension for the outputs, defaults to <data_dir>/derivatives/flirt-<image_type>_qc
+    :type out_base: str, optional
+
+    :return: fullpath to the HTML summary
+    :rtype: str
+    """
+    import html
+    import pandas as pd
+    out_base = out_base or os.path.join(data_dir, 'derivatives', f"flirt-{image_type}_qc")
+    rows = []
+    for f in sorted(glob(os.path.join(data_dir, 'derivatives', 'sub-*', '**', image_type, '*_desc-flirtqc_*.json'), recursive=True)):
+        with open(f) as j:
+            d = json.load(j)
+        r = {'file': os.path.basename(d['main image']), 'report': d['report']}
+        for space, m in d['metrics'].items():
+            for k, v in m.items():
+                r[f"{space}_{k}"] = v
+        rows.append(r)
+    if not rows:
+        print(f"No FLIRT QC files found for {image_type}")
+        return None
+    df = pd.DataFrame(rows)
+    if 'T1w_correlation' in df:
+        df = df.sort_values('T1w_correlation', na_position='first')
+    df.to_csv(out_base + '.tsv', sep='\t', index=False)
+    base = os.path.dirname(out_base)
+    cols = [c for c in df.columns if c not in ('file', 'report')]
+    body = ''
+    for _, r in df.iterrows():
+        body += f"<tr><td><a href=\"{html.escape(os.path.relpath(r['report'], base))}\">{html.escape(r['file'])}</a></td>" + ''.join(f"<td>{'' if pd.isna(r[c]) else r[c]}</td>" for c in cols) + '</tr>'
+    with open(out_base + '.html', 'w') as fp:
+        fp.write(f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>FLIRT QC: {html.escape(image_type)}</title>
+<style>body{{font-family:sans-serif;margin:2em}} table{{border-collapse:collapse}} td,th{{border:1px solid #ccc;padding:4px 8px}}</style></head><body>
+<h1>FLIRT QC summary: {html.escape(image_type)}</h1><p>{len(df)} images, lowest T1w correlation first. Click a file to open its report.</p>
+<table><tr><th>file</th>{''.join(f'<th>{html.escape(c)}</th>' for c in cols)}</tr>{body}</table></body></html>""")
+    print(f"QC summary: {out_base}.html")
+    return out_base + '.html'
 
 
 if __name__ == '__main__':
@@ -990,15 +902,9 @@ if __name__ == '__main__':
     The entry point of this program for command-line utilization.
     """
     options = parser.parse_args()
-    argsDict = {}
-    if options.BET_PARAMS:
-        argsDict['bet_params_file'] = options.BET_PARAMS
-    if options.OVERWRITE:
-        argsDict['overwrite'] = options.OVERWRITE
-    if options.progress:
-        argsDict['progress'] = options.progress
-    flirt(options.IN_FILE,options.DATA_DIR,options.FLIRT_PARAMS,**argsDict)
-
-
-
-
+    try:
+        flirt(options.IN_FILE, options.DATA_DIR, options.CONTROL_FILE, overwrite=options.OVERWRITE, progress=options.progress)
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)
