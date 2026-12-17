@@ -7,7 +7,8 @@
 # Modified on 7 Feb 2024 - added condor job support
 # Modified on 16 Dec 2026 - several metrics per input type ("metrics" in the input JSON) and --organize
 #                         - "mul" in the input JSON keeps the precision of small values (MD/AD/RD)
-#                         - "seg" in the input JSON selects the FreeSurfer segmentation (aparc+aseg default, or wmparc)
+#                         - "seg" in the input JSON selects the FreeSurfer segmentation(s) (aparc+aseg default, wmparc,
+#                           or a list such as ["aparc+aseg","wmparc"] for gray and white matter in one run)
 
 import os
 # import pymysql
@@ -27,13 +28,13 @@ import re
 # sys.path.append(REALPATH)
 
 import wsuconnect.support_tools as st
-from wsuconnect.support_tools.organize_segstats import segstats_patterns, segstats_dat_globs, organize_options, segstats_multiplier
+from wsuconnect.support_tools.organize_segstats import segstats_patterns, segstats_dat_globs, organize_options, segstats_multiplier, segstats_segs
 
 
 
 # GLOBAL INFO
 #versioning
-VERSION = '3.2.0'
+VERSION = '3.3.0'
 DATE = '16 December 2026'
 
 
@@ -145,7 +146,7 @@ if __name__ == '__main__':
     #find every segmentation used by the selected input types ("seg" in the input JSON,
     #default aparc+aseg) and group them by segmentation, subject and session
     d_segsByName = {}
-    for segName in sorted(set(segstatsInput[t].get('seg','aparc+aseg') for t in ls_inputType)):
+    for segName in sorted(set(s for t in ls_inputType for s in segstats_segs(segstatsInput[t]))):
         segRegex = '^' + segName.replace('.','[.]').replace('+','[+]') + '[.]mgz$'
         allSegsToProcess = st.mysql.sql_query(searchtable=st.creds.searchTable,regex=segRegex,searchcol='filename',progress=False)
         d_segsByName[segName] = {}
@@ -165,10 +166,8 @@ if __name__ == '__main__':
 
         #loop over all provided imaging types
         for inputType in ls_inputType:
-            segName = segstatsInput[inputType].get('seg','aparc+aseg')
-            d_subSegs = d_segsByName[segName].get(subId, {})
-            ls_subSegs = [s for segs in d_subSegs.values() for s in segs]
-            if not ls_subSegs:
+            ls_segNames = [n for n in segstats_segs(segstatsInput[inputType]) if d_segsByName[n].get(subId)]
+            if not ls_segNames:
                 continue
 
             #find the input files for every session of this subject (one search per metric, e.g. FA, MD, AD, RD)
@@ -191,35 +190,40 @@ if __name__ == '__main__':
                 if st.subject.discard:
                     continue
 
-                #pair the input file with the segmentation from the same session,
-                #or with the subject's only segmentation when FreeSurfer was not run sessionwise
-                if st.subject.sesNum in d_subSegs and len(d_subSegs[st.subject.sesNum]) == 1:
-                    asegToProcess = d_subSegs[st.subject.sesNum][0]
-                elif len(ls_subSegs) == 1:
-                    asegToProcess = ls_subSegs[0]
-                else:
-                    print(f"\tWARNING: no unique {segName}.mgz for sub-{st.subject.id} ses-{st.subject.sesNum}, skipping {inTargFile}")
-                    for s in ls_subSegs:
-                        print(f"\t\tfound: {s}")
-                    continue
-                print(f"\tusing segmentation: {asegToProcess}")
-
                 outDir = os.path.join(st.creds.dataDir,'derivatives','sub-' + st.subject.id, 'ses-' + st.subject.sesNum,segstatsInput[inputType]['type'])
 
-                if options.SUBMIT:
-                    argStr = f'--in-file {inTargFile} --seg {asegToProcess} --out-dir {outDir}'
-                    if d_fileMul.get(inTargFile):
-                        argStr += f' --mul {d_fileMul[inTargFile]:g}'
-                    if options.OVERWRITE:
-                        argStr += ' --overwrite'
-                    #name each argument so condor writes a separate .output/.error/.log per input file
-                    jobName = re.sub(r'[^A-Za-z0-9_-]','_',os.path.basename(inTargFile).replace('.nii.gz',''))
-                    job_segstats.add_arg(argStr, name=jobName)
-                    segstats_flag = True
-                    if options.progress:
-                        print('Added job for mri_segstats for ' + inTargFile)
-                else:
-                    st.compute_segstats(inTargFile,asegToProcess,outDir,options.OVERWRITE,d_fileMul.get(inTargFile))
+                #one segstats run per segmentation (e.g. aparc+aseg for cortex, wmparc for white matter)
+                for segName in ls_segNames:
+                    d_subSegs = d_segsByName[segName][subId]
+                    ls_subSegs = [s for segs in d_subSegs.values() for s in segs]
+
+                    #pair the input file with the segmentation from the same session,
+                    #or with the subject's only segmentation when FreeSurfer was not run sessionwise
+                    if st.subject.sesNum in d_subSegs and len(d_subSegs[st.subject.sesNum]) == 1:
+                        asegToProcess = d_subSegs[st.subject.sesNum][0]
+                    elif len(ls_subSegs) == 1:
+                        asegToProcess = ls_subSegs[0]
+                    else:
+                        print(f"\tWARNING: no unique {segName}.mgz for sub-{st.subject.id} ses-{st.subject.sesNum}, skipping {inTargFile}")
+                        for s in ls_subSegs:
+                            print(f"\t\tfound: {s}")
+                        continue
+                    print(f"\tusing segmentation: {asegToProcess}")
+
+                    if options.SUBMIT:
+                        argStr = f'--in-file {inTargFile} --seg {asegToProcess} --out-dir {outDir}'
+                        if d_fileMul.get(inTargFile):
+                            argStr += f' --mul {d_fileMul[inTargFile]:g}'
+                        if options.OVERWRITE:
+                            argStr += ' --overwrite'
+                        #name each argument so condor writes a separate .output/.error/.log per input file
+                        jobName = re.sub(r'[^A-Za-z0-9_-]','_',os.path.basename(inTargFile).replace('.nii.gz','') + '_' + segName)
+                        job_segstats.add_arg(argStr, name=jobName)
+                        segstats_flag = True
+                        if options.progress:
+                            print('Added job for mri_segstats for ' + inTargFile)
+                    else:
+                        st.compute_segstats(inTargFile,asegToProcess,outDir,options.OVERWRITE,d_fileMul.get(inTargFile))
 
     #combine the .dat files into group tables
     if options.ORGANIZE:
@@ -250,10 +254,13 @@ if __name__ == '__main__':
                     argStr += f' --participants {groupIdFile}'
                 for stat in kwargs['stats']:
                     argStr += f' --stat {stat}'
-                if kwargs['include']:
-                    argStr += f" --include {kwargs['include']}"
-                if kwargs['exclude']:
-                    argStr += f" --exclude {kwargs['exclude']}"
+                for opt in ('include','exclude'):
+                    if isinstance(kwargs[opt],dict):
+                        for seg, regex in kwargs[opt].items():
+                            if regex:
+                                argStr += f" --{opt}-for {seg} {regex}"
+                    elif kwargs[opt]:
+                        argStr += f" --{opt} {kwargs[opt]}"
                 if kwargs['split_by']:
                     argStr += f" --split-by {kwargs['split_by']}"
                 job_organize.add_arg(argStr, name='organize_' + inputType)
