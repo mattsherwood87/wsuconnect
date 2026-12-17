@@ -551,6 +551,9 @@ def extract_reference_volume(in_file: str, volume, out_file: str) -> str:
     import numpy as np
     img = nib.load(in_file)
     data = np.asanyarray(img.dataobj, dtype=np.float32)
+    if data.ndim > 4:
+        #some scanner exports put the volumes in the 5th dimension
+        data = data.reshape(data.shape[:3] + (-1,))
     if data.ndim == 4:
         n = data.shape[3]
         if volume == 'mean':
@@ -567,6 +570,36 @@ def extract_reference_volume(in_file: str, volume, out_file: str) -> str:
     out.header.set_xyzt_units('mm', 'sec')
     _save(out, out_file)
     return out_file
+
+
+def split_volumes(in_file: str, out_files: list) -> list:
+    """
+    Write each volume of a 4D (or 5D) image to its own 3D file, e.g. a Philips APTw export that holds
+    the APTw/M0 image and the MTRasym map in one file.
+
+    :param in_file: fullpath to the multi-volume image
+    :type in_file: str
+
+    :param out_files: one fullpath per volume, in volume order
+    :type out_files: list
+
+    :return: out_files
+    :rtype: list
+    """
+    import nibabel as nib
+    import numpy as np
+    img = nib.load(in_file)
+    data = np.asanyarray(img.dataobj, dtype=np.float32)
+    data = data[..., None] if data.ndim == 3 else data.reshape(data.shape[:3] + (-1,))
+    if data.shape[3] != len(out_files):
+        raise ValueError(f"{in_file} has {data.shape[3]} volumes but volume_labels lists {len(out_files)}")
+    hdr = img.header.copy()
+    hdr.set_data_dtype(np.float32)
+    for t, f in enumerate(out_files):
+        out = nib.Nifti1Image(data[..., t], img.affine, hdr)
+        out.header.set_xyzt_units('mm', 'sec')
+        _save(out, f)
+    return out_files
 
 
 def mask_image(in_file: str, mask_file: str, out_file: str) -> str:
@@ -999,7 +1032,19 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
         files['ITK affine'] = itkTxt
 
         # ---------------- 4. resample ----------------
-        jobs = [(IN_FILE, mainOut, order)] + [
+        #volume_labels: write each volume as its own image (desc-<label>) instead of one multi-volume output
+        volLabels = main.get('volume_labels')
+        if volLabels:
+            volInterp = main.get('volume_interpolation', {})
+            volFiles = [os.path.join(outDir, build_bids(out_labels(mainOut, {}, description=v, extension='nii.gz'))) for v in volLabels]
+            split_volumes(IN_FILE, volFiles)
+            mainJobs = [(f, out_labels(mainOut, {}, description=v), _ORDER[volInterp.get(v, params['interpolation']).lower()])
+                        for f, v in zip(volFiles, volLabels)]
+            for f in volFiles:
+                files[f"{os.path.basename(f)} (volume of {os.path.basename(IN_FILE)})"] = f
+        else:
+            mainJobs = [(IN_FILE, mainOut, order)]
+        jobs = mainJobs + [
             (f, out_labels(parse_bids(f), sp.get('output_bids_labels', {})), _ORDER[sp.get('interpolation', params['interpolation']).lower()])
             for f, sp in secondaries]
         regT1 = os.path.join(outDir, build_bids(out_labels(mainOut, {}, space='T1w', description='ref', extension='nii.gz')))
@@ -1106,11 +1151,11 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
 
         for f, labels, o in jobs[1:]:
             reg = os.path.join(outDir, build_bids(out_labels(labels, {}, space='T1w', extension='nii.gz')))
-            png2 = os.path.join(figDir, build_bids(out_labels(labels, {}, description='coreg', extension='png')))
+            png2 = os.path.join(figDir, build_bids(out_labels(labels, {}, description=f"{labels.get('description') or ''}coreg", extension='png')))
             secName = '_'.join(p for p in os.path.basename(reg).split('_') if not p.startswith(('sub-', 'ses-', 'space-')))
             qc_figure([(f"{secName.split('.')[0]} in T1w", reg, 'viridis', anat['t1w'])], contour, png2,
                       os.path.basename(reg), nSlices, cut_extent=reg)
-            sections.append((f"{os.path.basename(f)} in T1w", png2, f"Secondary image resampled with the main image's registration. {contourText}."))
+            sections.append((f"{os.path.basename(reg).split('_space-')[0]} in T1w", png2, f"Resampled with the main image's registration. {contourText}."))
 
         if regFS:
             aseg = os.path.join(fs['subject_dir'], 'mri', 'aparc+aseg.mgz')
