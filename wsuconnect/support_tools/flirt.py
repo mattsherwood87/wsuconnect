@@ -572,7 +572,37 @@ def extract_reference_volume(in_file: str, volume, out_file: str) -> str:
     return out_file
 
 
-def split_volumes(in_file: str, out_files: list) -> list:
+def philips_display_factor(in_file: str) -> float:
+    """
+    Factor that converts dcm2niix Philips "floating point" values to the values the scanner displays
+    (e.g. APTw/MTRasym in percent): display = value x PhilipsRescaleSlope x PhilipsScaleSlope.
+
+    Read from the image's JSON sidecar. Returns None when the sidecar says the image already holds display
+    values (``UsePhilipsFloatNotDisplayScaling`` is not 1) or the slopes are missing.
+
+    :param in_file: fullpath to the NIfTI image (its .json sidecar is read)
+    :type in_file: str
+
+    :return: scale factor, or None
+    :rtype: float
+    """
+    side = in_file.split('.nii')[0] + '.json'
+    if not os.path.isfile(side):
+        print(f"WARNING: no JSON sidecar for {in_file}, cannot apply Philips display scaling")
+        return None
+    with open(side) as j:
+        d = json.load(j)
+    if int(d.get('UsePhilipsFloatNotDisplayScaling', 0)) != 1:
+        print(f"Philips display scaling not needed: {os.path.basename(side)} does not set UsePhilipsFloatNotDisplayScaling to 1")
+        return None
+    rs, ss = d.get('PhilipsRescaleSlope'), d.get('PhilipsScaleSlope')
+    if not rs or not ss:
+        print(f"WARNING: PhilipsRescaleSlope/PhilipsScaleSlope missing in {side}, cannot apply Philips display scaling")
+        return None
+    return float(rs) * float(ss)
+
+
+def split_volumes(in_file: str, out_files: list, factors: list=None) -> list:
     """
     Write each volume of a 4D (or 5D) image to its own 3D file, e.g. a Philips APTw export that holds
     the APTw/M0 image and the MTRasym map in one file.
@@ -582,6 +612,9 @@ def split_volumes(in_file: str, out_files: list) -> list:
 
     :param out_files: one fullpath per volume, in volume order
     :type out_files: list
+
+    :param factors: one multiplier per volume (None leaves that volume unchanged), defaults to None
+    :type factors: list, optional
 
     :return: out_files
     :rtype: list
@@ -596,10 +629,22 @@ def split_volumes(in_file: str, out_files: list) -> list:
     hdr = img.header.copy()
     hdr.set_data_dtype(np.float32)
     for t, f in enumerate(out_files):
-        out = nib.Nifti1Image(data[..., t], img.affine, hdr)
+        vol = data[..., t] * factors[t] if factors and factors[t] else data[..., t]
+        out = nib.Nifti1Image(vol, img.affine, hdr)
         out.header.set_xyzt_units('mm', 'sec')
         _save(out, f)
     return out_files
+
+
+def _scale_image(in_file: str, out_file: str, factor: float) -> str:
+    """Multiply every voxel of an image (any number of volumes) by factor."""
+    import nibabel as nib
+    import numpy as np
+    img = nib.load(in_file)
+    hdr = img.header.copy()
+    hdr.set_data_dtype(np.float32)
+    _save(nib.Nifti1Image(np.asanyarray(img.dataobj, dtype=np.float32) * factor, img.affine, hdr), out_file)
+    return out_file
 
 
 def mask_image(in_file: str, mask_file: str, out_file: str) -> str:
@@ -1034,6 +1079,8 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
         # ---------------- 4. resample ----------------
         #volume_labels: write each volume as its own image. Each entry is either BIDS labels for that volume,
         #e.g. {"acquisition": "mtrasym", "interpolation": "linear"}, or a string used as desc-<label>
+        scaleInfo = {}   #extra sidecar fields per resampled input
+        srcMap = {}      #scaled working copy -> original file, for the sidecar Sources
         volLabels = main.get('volume_labels')
         if volLabels:
             volInterp = main.get('volume_interpolation', {})
@@ -1048,12 +1095,34 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
             volFiles = [os.path.join(outDir, build_bids({**lab, 'extension': 'nii.gz'})) for lab, _ in volOut]
             if len(set(volFiles)) != len(volFiles):
                 raise ValueError(f"volume_labels must give each volume a different name: {volLabels}")
-            split_volumes(IN_FILE, volFiles)
+            factors = [None] * len(volLabels)
+            pds = main.get('philips_display_scaling')
+            if pds:
+                fac = philips_display_factor(IN_FILE)
+                if fac:
+                    names = [v if isinstance(v, str) else v.get('description') or v.get('acquisition') for v in volLabels]
+                    factors = [fac if (pds is True or n in pds) else None for n in names]
+            split_volumes(IN_FILE, volFiles, factors)
+            for f, fac in zip(volFiles, factors):
+                if fac:
+                    scaleInfo[f] = {'PhilipsDisplayScaling': {'Factor': fac, 'Formula': 'value x PhilipsRescaleSlope x PhilipsScaleSlope',
+                                                              'Source': _source(IN_FILE.split('.nii')[0] + '.json', DATA_DIR)}}
+                    if progress:
+                        print(f"Philips display scaling x{fac:.6g} applied to {os.path.basename(f)}")
             mainJobs = [(f, lab, _ORDER[interp.lower()]) for f, (lab, interp) in zip(volFiles, volOut)]
             for f in volFiles:
                 files[f"{os.path.basename(f)} (volume of {os.path.basename(IN_FILE)})"] = f
         else:
             mainJobs = [(IN_FILE, mainOut, order)]
+            if main.get('philips_display_scaling') is True:
+                fac = philips_display_factor(IN_FILE)
+                if fac:
+                    scaled = os.path.join(work, os.path.basename(IN_FILE))
+                    _scale_image(IN_FILE, scaled, fac)
+                    srcMap[scaled] = IN_FILE
+                    scaleInfo[scaled] = {'PhilipsDisplayScaling': {'Factor': fac, 'Formula': 'value x PhilipsRescaleSlope x PhilipsScaleSlope',
+                                                                   'Source': _source(IN_FILE.split('.nii')[0] + '.json', DATA_DIR)}}
+                    mainJobs = [(scaled, mainOut, order)]
         jobs = mainJobs + [
             (f, out_labels(parse_bids(f), sp.get('output_bids_labels', {})), _ORDER[sp.get('interpolation', params['interpolation']).lower()])
             for f, sp in secondaries]
@@ -1066,7 +1135,8 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
                 print(f"Resampling {os.path.basename(f)} -> {os.path.basename(out)}")
             resample(f, [aff], anat['t1w'], out, o)
             _write_json(out.replace('.nii.gz', '.json'), {
-                'Sources': [_source(f, DATA_DIR), _source(anat['t1w'], DATA_DIR)],
+                **scaleInfo.get(f, {}),
+                'Sources': [_source(srcMap.get(f, f), DATA_DIR), _source(anat['t1w'], DATA_DIR)],
                 'SpatialReference': _source(anat['t1w'], DATA_DIR),
                 'Transforms': [_source(itkTxt, DATA_DIR)],
                 'RegistrationVolume': _source(refVol, DATA_DIR),
@@ -1098,7 +1168,8 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
                         print(f"Resampling {os.path.basename(f)} -> {os.path.basename(out)}")
                     resample(f, fsChain, fs['t1'], out, o)
                     _write_json(out.replace('.nii.gz', '.json'), {
-                        'Sources': [_source(f, DATA_DIR)],
+                        **scaleInfo.get(f, {}),
+                        'Sources': [_source(srcMap.get(f, f), DATA_DIR)],
                         'SpatialReference': _source(fs['t1'], DATA_DIR),
                         'Transforms': ([_source(fs['xfm'], DATA_DIR)] if fs['xfm'] else []) + [_source(itkTxt, DATA_DIR)],
                         'RegistrationVolume': _source(refVol, DATA_DIR),
@@ -1130,7 +1201,8 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
                     print(f"Resampling {os.path.basename(f)} -> {os.path.basename(out)}")
                 resample(f, chain, ref, out, o)
                 _write_json(out.replace('.nii.gz', '.json'), {
-                    'Sources': [_source(f, DATA_DIR)],
+                    **scaleInfo.get(f, {}),
+                    'Sources': [_source(srcMap.get(f, f), DATA_DIR)],
                     'SpatialReference': _source(ref, DATA_DIR) if ref.startswith(DATA_DIR) else os.path.basename(ref),
                     'Transforms': [_source(std['xfm'], DATA_DIR), _source(itkTxt, DATA_DIR)],
                     'RegistrationVolume': _source(refVol, DATA_DIR),
