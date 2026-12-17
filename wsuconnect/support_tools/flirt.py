@@ -1032,14 +1032,24 @@ def flirt(IN_FILE: str, DATA_DIR: str, CONTROL_FILE: str, overwrite: bool=False,
         files['ITK affine'] = itkTxt
 
         # ---------------- 4. resample ----------------
-        #volume_labels: write each volume as its own image (desc-<label>) instead of one multi-volume output
+        #volume_labels: write each volume as its own image. Each entry is either BIDS labels for that volume,
+        #e.g. {"acquisition": "mtrasym", "interpolation": "linear"}, or a string used as desc-<label>
         volLabels = main.get('volume_labels')
         if volLabels:
             volInterp = main.get('volume_interpolation', {})
-            volFiles = [os.path.join(outDir, build_bids(out_labels(mainOut, {}, description=v, extension='nii.gz'))) for v in volLabels]
+            volOut = []
+            for v in volLabels:
+                if isinstance(v, dict):
+                    v = dict(v)
+                    interp = v.pop('interpolation', params['interpolation'])
+                    volOut.append((out_labels(mainOut, v), interp))
+                else:
+                    volOut.append((out_labels(mainOut, {}, description=v), volInterp.get(v, params['interpolation'])))
+            volFiles = [os.path.join(outDir, build_bids({**lab, 'extension': 'nii.gz'})) for lab, _ in volOut]
+            if len(set(volFiles)) != len(volFiles):
+                raise ValueError(f"volume_labels must give each volume a different name: {volLabels}")
             split_volumes(IN_FILE, volFiles)
-            mainJobs = [(f, out_labels(mainOut, {}, description=v), _ORDER[volInterp.get(v, params['interpolation']).lower()])
-                        for f, v in zip(volFiles, volLabels)]
+            mainJobs = [(f, lab, _ORDER[interp.lower()]) for f, (lab, interp) in zip(volFiles, volOut)]
             for f in volFiles:
                 files[f"{os.path.basename(f)} (volume of {os.path.basename(IN_FILE)})"] = f
         else:
